@@ -20,3 +20,5 @@ coverage.out
 *.swp
 *~
 
+# Builder output artifacts
+builder/bin/

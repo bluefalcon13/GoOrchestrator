@@ -1,0 +1,68 @@
+# ==============================================================================
+# GoOrchestrator Builder Makefile
+# Drops compiled binaries, test coverage, and artifacts strictly inside builder/
+# ==============================================================================
+
+# Directories relative to builder/
+BUILDER_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+ROOT_DIR    := $(abspath $(BUILDER_DIR)/..)
+OUTPUT_DIR  := $(BUILDER_DIR)/bin
+
+BINARY_NAME  := orchestrator
+DOCKER_IMAGE := go-orchestrator:latest
+DOCKERFILE   := $(BUILDER_DIR)/Dockerfile
+
+# Go toolchain settings
+GO      ?= go
+GOFLAGS ?= -trimpath
+LDFLAGS ?= -s -w
+
+.PHONY: all build build-static docker-build test test-coverage clean help
+
+all: build
+
+## build: Compiles the binary using host Go toolchain into builder/bin/
+build:
+	@mkdir -p $(OUTPUT_DIR)
+	@echo "==> Building $(BINARY_NAME) into $(OUTPUT_DIR)/..."
+	cd $(ROOT_DIR) && $(GO) build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o $(OUTPUT_DIR)/$(BINARY_NAME) ./main.go
+	@echo "==> Build complete: $(OUTPUT_DIR)/$(BINARY_NAME)"
+
+## build-static: Compiles a pure static, CGO-disabled binary into builder/bin/
+build-static:
+	@mkdir -p $(OUTPUT_DIR)
+	@echo "==> Building static $(BINARY_NAME) into $(OUTPUT_DIR)/..."
+	cd $(ROOT_DIR) && CGO_ENABLED=0 $(GO) build $(GOFLAGS) -ldflags "$(LDFLAGS) -extldflags '-static'" -o $(OUTPUT_DIR)/$(BINARY_NAME) ./main.go
+	@echo "==> Static build complete: $(OUTPUT_DIR)/$(BINARY_NAME)"
+
+## docker-build: Builds the minimal FROM scratch Docker container from ROOT_DIR
+docker-build:
+	@echo "==> Building Docker image $(DOCKER_IMAGE) from $(DOCKERFILE)..."
+	docker build -f $(DOCKERFILE) -t $(DOCKER_IMAGE) $(ROOT_DIR)
+	@echo "==> Docker image build complete: $(DOCKER_IMAGE)"
+
+## test: Runs all unit and integration tests across all packages
+test:
+	@echo "==> Running tests in $(ROOT_DIR)..."
+	cd $(ROOT_DIR) && $(GO) test -v -count=1 ./...
+
+## test-coverage: Runs all tests with coverage report output to builder/bin/
+test-coverage:
+	@mkdir -p $(OUTPUT_DIR)
+	@echo "==> Running tests with coverage..."
+	cd $(ROOT_DIR) && $(GO) test -count=1 -coverprofile=$(OUTPUT_DIR)/coverage.out ./...
+	cd $(ROOT_DIR) && $(GO) tool cover -func=$(OUTPUT_DIR)/coverage.out
+
+## clean: Removes all compiled binaries, test coverage, and temporary artifacts in builder/
+clean:
+	@echo "==> Cleaning builder artifacts in $(OUTPUT_DIR)..."
+	@rm -rf $(OUTPUT_DIR)
+	@rm -f $(ROOT_DIR)/go-orchestrator $(ROOT_DIR)/orchestrator $(ROOT_DIR)/orchestrator.db
+	@echo "==> Clean complete."
+
+## help: Prints this help message
+help:
+	@echo "Usage: make -f Makefile.golang [target]"
+	@echo ""
+	@echo "Targets:"
+	@sed -n 's/^## //p' $(MAKEFILE_LIST) | column -t -s ':'
