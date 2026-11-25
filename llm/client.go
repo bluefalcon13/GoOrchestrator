@@ -10,10 +10,7 @@ package llm
 
 import (
 	"context"
-	"fmt"
-	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 )
 
@@ -87,18 +84,6 @@ const (
 	ModeHTTP Mode = "http"
 )
 
-// ParseMode converts a flag value into a Mode.
-func ParseMode(s string) (Mode, error) {
-	switch Mode(strings.ToLower(strings.TrimSpace(s))) {
-	case ModeMock:
-		return ModeMock, nil
-	case ModeHTTP:
-		return ModeHTTP, nil
-	default:
-		return "", fmt.Errorf("unknown llm mode %q (want %q or %q)", s, ModeMock, ModeHTTP)
-	}
-}
-
 // ClientOption customises NewClient.
 type ClientOption func(*clientConfig)
 
@@ -106,36 +91,12 @@ type clientConfig struct {
 	mode        Mode
 	model       string
 	apiKey      string
-	timeout     time.Duration
-	maxRetries  int
 	httpClient  *http.Client
 	mockLatency time.Duration
-	logger      *slog.Logger
 }
 
 // WithMode selects the backend implementation (default ModeMock).
 func WithMode(m Mode) ClientOption { return func(c *clientConfig) { c.mode = m } }
-
-// WithModel sets the default model name sent to the backend.
-func WithModel(model string) ClientOption { return func(c *clientConfig) { c.model = model } }
-
-// WithAPIKey sets a bearer token for HTTP backends.
-func WithAPIKey(key string) ClientOption { return func(c *clientConfig) { c.apiKey = key } }
-
-// WithTimeout sets the per-HTTP-request timeout.
-func WithTimeout(d time.Duration) ClientOption { return func(c *clientConfig) { c.timeout = d } }
-
-// WithMaxRetries sets how many times transient HTTP failures are retried.
-func WithMaxRetries(n int) ClientOption { return func(c *clientConfig) { c.maxRetries = n } }
-
-// WithHTTPClient injects a custom *http.Client (overrides WithTimeout).
-func WithHTTPClient(hc *http.Client) ClientOption { return func(c *clientConfig) { c.httpClient = hc } }
-
-// WithMockLatency sets the simulated latency of the mock backend.
-func WithMockLatency(d time.Duration) ClientOption { return func(c *clientConfig) { c.mockLatency = d } }
-
-// WithLogger sets the client logger.
-func WithLogger(l *slog.Logger) ClientOption { return func(c *clientConfig) { c.logger = l } }
 
 // NewClient builds an LLMClient for the backend at baseURL. Without options
 // it returns the deterministic mock so the orchestrator runs offline.
@@ -143,10 +104,9 @@ func NewClient(baseURL string, opts ...ClientOption) LLMClient {
 	cfg := clientConfig{
 		mode:        ModeMock,
 		model:       "default",
-		timeout:     300 * time.Second,
-		maxRetries:  3,
+		apiKey:      "local",
+		httpClient:  &http.Client{Timeout: 300 * time.Second},
 		mockLatency: 150 * time.Millisecond,
-		logger:      slog.Default(),
 	}
 	for _, opt := range opts {
 		opt(&cfg)

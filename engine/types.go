@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"go-orchestrator/llm"
-	"go-orchestrator/tasks"
 )
 
 // TaskStatus represents the lifecycle state of a leaf task node.
@@ -120,40 +119,6 @@ type SeedPlanEvent struct {
 	PlanID  string
 	RawJSON string
 	ReplyCh chan CommandResult
-}
-
-// TaskExecutionResultEvent carries the output of an asynchronous worker execution.
-type TaskExecutionResultEvent struct {
-	PlanID  string
-	TaskID  string
-	Output  tasks.TaskOutput
-	Err     error
-	Attempt int
-}
-
-// TaskReviewResultEvent carries the verdict from the LRM Reviewer hat.
-type TaskReviewResultEvent struct {
-	PlanID  string
-	TaskID  string
-	Verdict llm.ReviewVerdict
-	Err     error
-	Attempt int
-}
-
-// TaskEscalatedEvent signals that a task has failed review retries or requires clarification.
-type TaskEscalatedEvent struct {
-	PlanID   string
-	TaskID   string
-	Reason   string
-	Attempts int
-}
-
-// RemediationResultEvent carries the decision from the LRM Project Manager hat.
-type RemediationResultEvent struct {
-	PlanID      string
-	TaskID      string
-	Remediation llm.Remediation
-	Err         error
 }
 
 // ClarificationResolvedEvent applies user-provided clarification back onto a paused task.

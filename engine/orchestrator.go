@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"log/slog"
 	"os"
 	"sort"
@@ -15,7 +16,6 @@ import (
 	"time"
 
 	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/agent/workflowagent"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/workflow"
@@ -580,10 +580,17 @@ func (o *Orchestrator) buildPlanWorkflowAgentLocked(plan *PlanNode) (agent.Agent
 		}
 	}
 
-	return workflowagent.New(workflowagent.Config{
+	wf, err := workflow.New(sanitizeWorkflowName(plan.ID), eb.Build(), workflow.WithMaxConcurrency(3))
+	if err != nil {
+		return nil, err
+	}
+
+	return agent.New(agent.Config{
 		Name:        sanitizeWorkflowName(plan.ID),
 		Description: plan.Title,
-		Edges:       eb.Build(),
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return wf.Run(ctx)
+		},
 	})
 }
 
@@ -704,6 +711,21 @@ func (o *Orchestrator) executeTaskNode(ctx agent.Context, planID, taskID string)
 		o.mu.Lock()
 		task.Output = output.Content
 		task.Artifacts = output.Artifacts
+
+		// Exploratory and extraction tasks (rag_index, rag_search, text_extract) do not
+		// produce executable code and should not be submitted to the software Code Reviewer.
+		// Successful execution by the task handler constitutes completion.
+		if task.TaskType != "code_gen" {
+			task.Status = StatusCompleted
+			task.LastScore = 1.0
+			task.UpdatedAt = time.Now()
+			o.rollupPlanLocked(plan)
+			finalOut := task.Output
+			o.mu.Unlock()
+			o.log.Info("exploratory task completed successfully", "plan_id", planID, "task_id", taskID, "type", task.TaskType)
+			return finalOut, nil
+		}
+
 		task.Status = StatusReviewing
 		task.UpdatedAt = time.Now()
 		o.rollupPlanLocked(plan)

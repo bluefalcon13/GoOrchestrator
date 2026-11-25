@@ -31,7 +31,7 @@ import (
 func main() {
 	port := flag.String("port", "8080", "HTTP server port")
 	lrmURL := flag.String("lrm-url", "http://localhost:8000", "Base URL for Large Reasoning Model (vLLM Gemma 4 26B)")
-	workerURL := flag.String("worker-url", "http://localhost:8001", "Base URL for Leaf Worker (NPU Qwen 7B)")
+	workerURL := flag.String("worker-url", "http://localhost:8001", "Base URL for NPU autocomplete service (excluded from DAG code_gen spillover)")
 	embedURL := flag.String("embed-url", "http://llama-embed:8080", "Base URL for Llama.cpp Embedding backend")
 	rerankURL := flag.String("rerank-url", "http://llama-rerank:8080", "Base URL for Llama.cpp Reranker backend")
 	qdrantURL := flag.String("qdrant-url", "http://qdrant:6333", "Base URL for Qdrant Vector Database")
@@ -52,16 +52,20 @@ func main() {
 		log.Fatalf("Failed to initialize ADK LRM model: %v", err)
 	}
 
-	// 2. Worker Router (Local XDNA 2 NPU + Dynamic Remote Workers)
-	workerRouter := engine.NewWorkerRouter(llm.ModeHTTP, engine.WorkerNode{
-		ID:          "npu-local",
-		Name:        "AMD XDNA 2 NPU (Ryzen AI)",
-		URL:         *workerURL,
-		Type:        "npu",
-		MaxContext:  8192,
-		Concurrency: 1,
-		Tags:        []string{"npu", "local", "fast"},
-	})
+	// 2. Worker Router (Primary 8060S iGPU via vLLM + Dynamic Remote Workers; NPU reserved for IDE autocomplete)
+	workerRouter := engine.NewWorkerRouter(
+		llm.ModeHTTP,
+		engine.WorkerNode{
+			ID:          "gpu-local",
+			Name:        "AMD Radeon 8060S iGPU (vLLM LRM)",
+			URL:         *lrmURL,
+			Type:        "gpu",
+			MaxContext:  131072,
+			Concurrency: 3, // Reserves slot for interactive user chat, up to 3 parallel background GPU workers
+			Tags:        []string{"gpu", "local", "fast", "high-context"},
+		},
+	)
+	log.Printf("[WorkerRouter] Registered primary worker gpu-local (%s); NPU worker (%s) reserved for IDE autocomplete", *lrmURL, *workerURL)
 
 	// 3. RAG Client (Zen 5 CPU Cluster)
 	ragClient := rag.NewHTTPRAGClient(*embedURL, *rerankURL, *qdrantURL)
@@ -156,11 +160,39 @@ func main() {
 	mcpServer := orchagent.NewMCPServer(oCtx)
 	mcpServer.RegisterRoutes(mux)
 
-	// OpenAI-Compatible Smart Gateway Proxy (Protects context window from large file pastes)
+	// OpenAI-Compatible Smart Gateway Proxy (Protects context window from large file pastes, holds live SSE streams for active plan status)
 	gw, err := gateway.NewProxyGateway(gateway.GatewayConfig{
 		TargetBaseURL:  *lrmURL,
 		DataDir:        "/data",
-		MaxInlineBytes: 16 * 1024,
+		MaxInlineBytes: 32 * 1024,
+		PlanQuery: func(ctx context.Context, planID string) (*engine.PlanNode, bool) {
+			qReply := make(chan engine.GetPlanResult, 1)
+			select {
+			case eventCh <- engine.GetPlanQuery{PlanID: planID, ReplyCh: qReply}:
+			case <-ctx.Done():
+				return nil, false
+			}
+			select {
+			case res := <-qReply:
+				return res.Plan, res.Found
+			case <-ctx.Done():
+				return nil, false
+			}
+		},
+		ActivePlans: func(ctx context.Context) []*engine.PlanNode {
+			qReply := make(chan []*engine.PlanNode, 1)
+			select {
+			case eventCh <- engine.ListPlansQuery{ReplyCh: qReply}:
+			case <-ctx.Done():
+				return nil
+			}
+			select {
+			case res := <-qReply:
+				return res
+			case <-ctx.Done():
+				return nil
+			}
+		},
 	})
 	if err != nil {
 		log.Fatalf("Failed to initialize gateway proxy: %v", err)
@@ -247,6 +279,101 @@ func main() {
 		res := <-cReply
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(res)
+	})
+
+	// Inspect full plan document or latest running plan
+	mux.HandleFunc("GET /api/v1/plans/{planID}", func(w http.ResponseWriter, r *http.Request) {
+		planID := r.PathValue("planID")
+		var targetPlan *engine.PlanNode
+		if planID == "latest" || planID == "active" {
+			listReply := make(chan []*engine.PlanNode, 1)
+			eventCh <- engine.ListPlansQuery{ReplyCh: listReply}
+			plans := <-listReply
+			for i := len(plans) - 1; i >= 0; i-- {
+				if plans[i].Status == engine.PlanStatusRunning || plans[i].Status == engine.PlanStatusCompleted {
+					targetPlan = plans[i]
+					break
+				}
+			}
+			if targetPlan == nil && len(plans) > 0 {
+				targetPlan = plans[len(plans)-1]
+			}
+		} else {
+			qReply := make(chan engine.GetPlanResult, 1)
+			eventCh <- engine.GetPlanQuery{PlanID: planID, ReplyCh: qReply}
+			planRes := <-qReply
+			if planRes.Found {
+				targetPlan = planRes.Plan
+			}
+		}
+
+		if targetPlan == nil {
+			http.Error(w, "plan not found", http.StatusNotFound)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(targetPlan)
+	})
+
+	// Direct artifact export endpoint: returns all verified code artifacts across completed tasks
+	mux.HandleFunc("GET /api/v1/plans/{planID}/artifacts", func(w http.ResponseWriter, r *http.Request) {
+		planID := r.PathValue("planID")
+		var targetPlan *engine.PlanNode
+		if planID == "latest" || planID == "active" {
+			listReply := make(chan []*engine.PlanNode, 1)
+			eventCh <- engine.ListPlansQuery{ReplyCh: listReply}
+			plans := <-listReply
+			for i := len(plans) - 1; i >= 0; i-- {
+				if plans[i].Status == engine.PlanStatusRunning || plans[i].Status == engine.PlanStatusCompleted {
+					targetPlan = plans[i]
+					break
+				}
+			}
+			if targetPlan == nil && len(plans) > 0 {
+				targetPlan = plans[len(plans)-1]
+			}
+		} else {
+			qReply := make(chan engine.GetPlanResult, 1)
+			eventCh <- engine.GetPlanQuery{PlanID: planID, ReplyCh: qReply}
+			planRes := <-qReply
+			if planRes.Found {
+				targetPlan = planRes.Plan
+			}
+		}
+
+		if targetPlan == nil {
+			http.Error(w, "plan not found", http.StatusNotFound)
+			return
+		}
+
+		type ArtifactExport struct {
+			TaskID    string  `json:"task_id"`
+			TaskTitle string  `json:"task_title"`
+			Path      string  `json:"path"`
+			Content   string  `json:"content"`
+			Score     float64 `json:"score"`
+		}
+
+		items := make([]ArtifactExport, 0)
+		for _, e := range targetPlan.Epics {
+			for _, s := range e.Stories {
+				for _, t := range s.Tasks {
+					for path, content := range t.Artifacts {
+						items = append(items, ArtifactExport{
+							TaskID:    t.ID,
+							TaskTitle: t.Title,
+							Path:      path,
+							Content:   content,
+							Score:     t.LastScore,
+						})
+					}
+				}
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(items)
 	})
 
 	// Worker fleet REST endpoints

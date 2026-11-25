@@ -53,9 +53,10 @@ type IngestFileArgs struct {
 }
 
 type DraftPlanArgs struct {
+	PlanID    string         `json:"plan_id,omitempty" jsonschema:"Optional existing plan ID to revise or update in-place"`
 	Title     string         `json:"title" jsonschema:"Descriptive title of the plan"`
 	Objective string         `json:"objective" jsonschema:"Detailed directive or objective describing what to build or analyze"`
-	Epics     []llm.EpicSpec `json:"epics" jsonschema:"Hierarchical list of Epics, Stories, and Tasks forming an acyclic DAG"`
+	Epics     []llm.EpicSpec `json:"epics" jsonschema:"Hierarchical list of Epics, Stories, and Tasks forming an acyclic DAG. Tasks can be exploratory ('rag_index', 'rag_search', 'extract') or implementation ('code_gen')"`
 }
 
 type ApprovePlanArgs struct {
@@ -64,6 +65,12 @@ type ApprovePlanArgs struct {
 
 type GetPlanStatusArgs struct {
 	PlanID string `json:"plan_id" jsonschema:"Deterministic ID of the plan to inspect"`
+}
+
+type UpdateTaskArgs struct {
+	PlanID        string `json:"plan_id" jsonschema:"ID of the plan containing the task"`
+	TaskID        string `json:"task_id" jsonschema:"ID of the task to update/remediate"`
+	Clarification string `json:"clarification" jsonschema:"Updated instructions, targeted sample patterns, or guidance to resolve failures"`
 }
 
 type ListWorkersArgs struct{}
@@ -185,6 +192,11 @@ func (o OrchestratorContext) ExecuteIngestFile(ctx context.Context, in IngestFil
 		if err != nil {
 			return "", fmt.Errorf("streaming file ingest error for %q: %w", resolvedPath, err)
 		}
+		if isCachedDataFile(resolvedPath) {
+			if rmErr := os.Remove(resolvedPath); rmErr == nil {
+				log.Printf("[Ingest] Auto-cleaned cached file %q after Qdrant indexing", resolvedPath)
+			}
+		}
 		return fmt.Sprintf("Successfully indexed %d chunks from file %s into collection %q (zero-RAM stream).", numChunks, resolvedPath, coll), nil
 	}
 
@@ -201,6 +213,14 @@ func (o OrchestratorContext) ExecuteIngestFile(ctx context.Context, in IngestFil
 	}
 
 	return "", fmt.Errorf("neither file_path nor content was provided for ingestion")
+}
+
+func isCachedDataFile(p string) bool {
+	cleaned := filepath.ToSlash(filepath.Clean(p))
+	base := filepath.Base(cleaned)
+	// Only auto-delete anonymous ephemeral interception dumps (intercepted_*.txt).
+	// Keep named user files (e.g. game.log, errors.log) so subsequent tasks and queries can access them.
+	return (strings.HasPrefix(cleaned, "/data/") || strings.HasPrefix(cleaned, "data/")) && strings.HasPrefix(base, "intercepted_")
 }
 
 func resolveExistingPath(raw string) (string, bool) {
@@ -251,9 +271,13 @@ func (o OrchestratorContext) ExecuteDraftPlan(ctx context.Context, planSpec llm.
 		planID = pSpec.ID
 	}
 
-	return fmt.Sprintf("DRAFT PLAN CREATED (ID: %s)\nStatus: Draft (Awaiting User Approval)\nObjective: %s\n"+
-		"Instruct the user to review this plan. To execute, call approve_plan with plan_id: %q.",
-		planID, planSpec.Objective, planID), nil
+	return fmt.Sprintf(
+		"DRAFT PLAN CREATED (ID: %s)\nStatus: Draft (Awaiting User Approval)\nObjective: %s\n"+
+			"Present this plan to the user for review and wait for explicit approval. "+
+			"Do NOT write files or implement these tasks yourself. "+
+			"Once approved, call strix_orchestrator_approve_plan (ADK: approve_plan) with plan_id: %q.",
+		planID, planSpec.Objective, planID,
+	), nil
 }
 
 // ExecuteApprovePlan moves a drafted plan into active DAG execution.
@@ -275,7 +299,12 @@ func (o OrchestratorContext) ExecuteApprovePlan(ctx context.Context, in ApproveP
 		return "", fmt.Errorf("approval failed: %s", cmdRes.Message)
 	}
 
-	return fmt.Sprintf("Plan %s APPROVED and actively executing. Monitor via get_plan_status.", planID), nil
+	return fmt.Sprintf(
+		"Plan %s APPROVED and now executing autonomously in the background on the Strix Orchestrator worker fleet (GPU/NPU).\n"+
+			"IMPORTANT: Do NOT write code, create files, or execute these tasks locally yourself while the plan is running — the orchestrator workers are already executing and reviewing them.\n"+
+			"Poll progress via strix_orchestrator_get_execution_status (ADK: get_plan_status) with plan_id=%q until the plan status reaches 'Completed', then write the synthesized files from each task's 'artifacts' map into the local workspace.",
+		planID, planID,
+	), nil
 }
 
 // ExecuteGetPlanStatus returns a JSON snapshot of a plan's live execution state.
@@ -311,6 +340,39 @@ func (o OrchestratorContext) ExecuteListWorkers() (string, error) {
 	return string(outBytes), nil
 }
 
+// ExecuteUpdateTask resolves clarification or supplies corrected guidance for a task, restarting background execution.
+func (o OrchestratorContext) ExecuteUpdateTask(ctx context.Context, in UpdateTaskArgs) (string, error) {
+	planID := strings.TrimSpace(in.PlanID)
+	taskID := strings.TrimSpace(in.TaskID)
+	clarification := strings.TrimSpace(in.Clarification)
+	if planID == "" || taskID == "" {
+		return "", fmt.Errorf("plan_id and task_id are required")
+	}
+
+	replyCh := make(chan engine.CommandResult, 1)
+	ev := engine.ClarificationResolvedEvent{
+		PlanID: planID,
+		TaskID: taskID,
+		Interpretation: llm.ClarificationInterpretation{
+			Acknowledgement:    fmt.Sprintf("Clarification applied to task %s", taskID),
+			AmendedDescription: clarification,
+		},
+		Answer:  clarification,
+		ReplyCh: replyCh,
+	}
+	if err := o.sendEvent(ctx, ev); err != nil {
+		return "", err
+	}
+	res, err := waitReply(ctx, replyCh)
+	if err != nil {
+		return "", err
+	}
+	if !res.Success {
+		return "", fmt.Errorf("failed to update task: %s", res.Message)
+	}
+	return fmt.Sprintf("Task %s in plan %s updated and resumed in background: %s", taskID, planID, res.Message), nil
+}
+
 // ----------------------------------------------------------------------------
 // ADK functiontool Wrappers
 // ----------------------------------------------------------------------------
@@ -336,9 +398,10 @@ func NewIngestFileTool(oCtx OrchestratorContext) (tool.Tool, error) {
 func NewDraftPlanTool(oCtx OrchestratorContext) (tool.Tool, error) {
 	return functiontool.New(functiontool.Config{
 		Name:        "draft_plan",
-		Description: "Submit and validate a proposed DAG plan without executing it. Verifies acyclicity and registers it as a draft awaiting human approval.",
+		Description: "Submit, validate, or revise a proposed DAG plan without executing it. If plan_id is provided, updates an existing draft in-place. Tasks can be exploratory (rag_index, rag_search, extract) or implementation (code_gen).",
 	}, func(ctx agent.Context, in DraftPlanArgs) (string, error) {
 		return oCtx.ExecuteDraftPlan(ctx, llm.PlanSpec{
+			ID:        strings.TrimSpace(in.PlanID),
 			Title:     in.Title,
 			Objective: in.Objective,
 			Epics:     in.Epics,
@@ -349,7 +412,7 @@ func NewDraftPlanTool(oCtx OrchestratorContext) (tool.Tool, error) {
 func NewApprovePlanTool(oCtx OrchestratorContext) (tool.Tool, error) {
 	return functiontool.New(functiontool.Config{
 		Name:        "approve_plan",
-		Description: "Approve a previously drafted plan to move it into active DAG execution.",
+		Description: "Approve a previously drafted plan to start autonomous background DAG execution on the Strix Orchestrator worker fleet (GPU/NPU). Do NOT execute or write files for tasks locally after calling this; monitor progress with get_plan_status.",
 	}, func(ctx agent.Context, in ApprovePlanArgs) (string, error) {
 		return oCtx.ExecuteApprovePlan(ctx, in)
 	})
@@ -358,16 +421,25 @@ func NewApprovePlanTool(oCtx OrchestratorContext) (tool.Tool, error) {
 func NewGetPlanStatusTool(oCtx OrchestratorContext) (tool.Tool, error) {
 	return functiontool.New(functiontool.Config{
 		Name:        "get_plan_status",
-		Description: "Inspect live execution progress, NPU worker task scores, and retries for a plan.",
+		Description: "Inspect live execution progress, worker task outputs/artifacts, reviewer scores, and retries for a plan.",
 	}, func(ctx agent.Context, in GetPlanStatusArgs) (string, error) {
 		return oCtx.ExecuteGetPlanStatus(ctx, in)
+	})
+}
+
+func NewUpdateTaskTool(oCtx OrchestratorContext) (tool.Tool, error) {
+	return functiontool.New(functiontool.Config{
+		Name:        "update_task",
+		Description: "Remediate a failed, timed-out, or paused task by providing updated guidance, lean sample lines, or corrected instructions. Resets attempts and restarts background execution without manual takeover.",
+	}, func(ctx agent.Context, in UpdateTaskArgs) (string, error) {
+		return oCtx.ExecuteUpdateTask(ctx, in)
 	})
 }
 
 func NewListWorkersTool(oCtx OrchestratorContext) (tool.Tool, error) {
 	return functiontool.New(functiontool.Config{
 		Name:        "list_workers",
-		Description: "Inspect registered worker nodes (local NPU and remote GPUs like 9070XT), queue depth, and status.",
+		Description: "Inspect registered worker nodes (local GPU, local Ryzen AI NPU, and remote GPUs like 9070XT), queue depth, and status.",
 	}, func(ctx agent.Context, in ListWorkersArgs) (string, error) {
 		return oCtx.ExecuteListWorkers()
 	})
@@ -401,7 +473,11 @@ func BuildTools(oCtx OrchestratorContext) ([]tool.Tool, error) {
 	if err != nil {
 		return nil, err
 	}
-	tools = append(tools, tDraft, tApprove, tStatus)
+	tUpdate, err := NewUpdateTaskTool(oCtx)
+	if err != nil {
+		return nil, err
+	}
+	tools = append(tools, tDraft, tApprove, tStatus, tUpdate)
 
 	if oCtx.WorkerRouter != nil {
 		tWorkers, err := NewListWorkersTool(oCtx)

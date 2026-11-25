@@ -30,23 +30,6 @@ type LRMPersonaEngine struct {
 // LRMOption customises an LRMPersonaEngine.
 type LRMOption func(*LRMPersonaEngine)
 
-// WithPersona overrides the profile of one hat.
-func WithPersona(p Persona) LRMOption {
-	return func(e *LRMPersonaEngine) { e.personas[p.Hat] = p }
-}
-
-// WithLRMModel sets the model name sent with every LRM request.
-func WithLRMModel(model string) LRMOption { return func(e *LRMPersonaEngine) { e.model = model } }
-
-// WithRepairAttempts sets how many times a contract violation is fed back to
-// the model for self-repair (default 2).
-func WithRepairAttempts(n int) LRMOption {
-	return func(e *LRMPersonaEngine) { e.repairAttempts = max(n, 0) }
-}
-
-// WithLRMLogger sets the logger.
-func WithLRMLogger(l *slog.Logger) LRMOption { return func(e *LRMPersonaEngine) { e.log = l } }
-
 // NewLRMPersonaEngine wraps client with multi-hat persona capabilities.
 func NewLRMPersonaEngine(client LLMClient, opts ...LRMOption) *LRMPersonaEngine {
 	e := &LRMPersonaEngine{

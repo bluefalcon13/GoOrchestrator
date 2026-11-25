@@ -1,9 +1,7 @@
 package engine
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -58,7 +56,7 @@ func NewWorkerRouter(defaultMode llm.Mode, defaultWorkers ...WorkerNode) *Worker
 	r := &WorkerRouter{
 		workers:     make(map[string]*WorkerNode),
 		defaultMode: defaultMode,
-		httpClient:  &http.Client{Timeout: 120 * time.Second},
+		httpClient:  &http.Client{Timeout: 300 * time.Second},
 		log:         slog.Default(),
 	}
 
@@ -177,8 +175,9 @@ func (r *WorkerRouter) SelectWorker(estimatedTokens int, requiredTags ...string)
 
 	// Priority heuristics:
 	// 1. Prefer workers with available concurrency headroom over saturated ("busy") workers
-	// 2. If small prompt (<= 8192) and NPU has capacity, prefer NPU (energy & bandwidth efficient)
+	// 2. Prefer high-throughput GPU/remote workers over NPU (keep NPU for spillover or explicit "npu" tag requests)
 	// 3. Otherwise prefer worker with lowest active jobs / least utilized
+	// 4. Deterministic tie-breaker by worker ID
 	sort.Slice(candidates, func(i, j int) bool {
 		cA, cB := candidates[i], candidates[j]
 		availA := cA.ActiveJobs < cA.Concurrency
@@ -186,18 +185,17 @@ func (r *WorkerRouter) SelectWorker(estimatedTokens int, requiredTags ...string)
 		if availA != availB {
 			return availA
 		}
-		if estimatedTokens <= 8192 {
-			if cA.Type == "npu" && cB.Type != "npu" {
-				return true
-			}
-			if cB.Type == "npu" && cA.Type != "npu" {
-				return false
-			}
+		rankA, rankB := workerTypeRank(cA.Type), workerTypeRank(cB.Type)
+		if rankA != rankB {
+			return rankA < rankB
 		}
 		// Least loaded
 		loadA := float64(cA.ActiveJobs) / float64(cA.Concurrency)
 		loadB := float64(cB.ActiveJobs) / float64(cB.Concurrency)
-		return loadA < loadB
+		if loadA != loadB {
+			return loadA < loadB
+		}
+		return cA.ID < cB.ID
 	})
 
 	selected := candidates[0]
@@ -207,6 +205,17 @@ func (r *WorkerRouter) SelectWorker(estimatedTokens int, requiredTags ...string)
 		selected.Status = "busy"
 	}
 	return selected, nil
+}
+
+func workerTypeRank(workerType string) int {
+	switch strings.ToLower(strings.TrimSpace(workerType)) {
+	case "gpu", "remote":
+		return 0
+	case "npu":
+		return 1
+	default:
+		return 2
+	}
 }
 
 func (r *WorkerRouter) releaseWorker(id string) {
@@ -278,52 +287,4 @@ func (r *WorkerRouter) Complete(ctx context.Context, req llm.CompletionRequest) 
 	}
 	r.mu.Unlock()
 	return resp, nil
-}
-
-// DirectExecute sends a structured WorkerExecuteRequest directly to the worker's /execute endpoint.
-func (r *WorkerRouter) DirectExecute(ctx context.Context, req map[string]any) (map[string]any, error) {
-	promptStr, _ := req["prompt"].(string)
-	if promptStr == "" {
-		instr, _ := req["instruction"].(string)
-		ctxStr, _ := req["context"].(string)
-		promptStr = ctxStr + "\n" + instr
-	}
-	totalTokens := estimateTokens(promptStr)
-
-	worker, err := r.SelectWorker(totalTokens)
-	if err != nil {
-		return nil, err
-	}
-	defer r.releaseWorker(worker.ID)
-
-	payloadBytes, err := json.Marshal(req)
-	if err != nil {
-		return nil, err
-	}
-
-	execURL := strings.TrimRight(worker.URL, "/") + "/execute"
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, execURL, bytes.NewReader(payloadBytes))
-	if err != nil {
-		return nil, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := r.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == 413 || resp.StatusCode == http.StatusRequestEntityTooLarge {
-		return nil, ErrContextLengthExceeded
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("worker returned HTTP %d", resp.StatusCode)
-	}
-
-	var res map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
-		return nil, err
-	}
-	return res, nil
 }

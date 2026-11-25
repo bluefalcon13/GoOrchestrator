@@ -176,10 +176,11 @@ func (s *MCPServer) toolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "strix_orchestrator_draft_plan",
-			"description": "Submit and validate a proposed DAG plan without executing it. Verifies acyclicity and registers it as a draft awaiting human approval.",
+			"description": "Submit and validate a proposed DAG plan without executing it. Verifies acyclicity and registers it as a draft awaiting human approval. Present the draft to the user and wait for explicit approval before calling strix_orchestrator_approve_plan.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
+					"plan_id":   map[string]any{"type": "string", "description": "Optional existing plan ID to revise or update in-place"},
 					"title":     map[string]any{"type": "string", "description": "Descriptive title of the plan"},
 					"objective": map[string]any{"type": "string", "description": "Directive describing what to build or investigate"},
 					"epics": map[string]any{
@@ -225,7 +226,7 @@ func (s *MCPServer) toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "strix_orchestrator_approve_plan",
-			"description": "Approve a previously drafted plan to move it into active DAG execution across local Ryzen AI NPU.",
+			"description": "Approve a previously drafted plan to start autonomous background DAG execution across the Strix Orchestrator worker fleet (local GPU, local Ryzen AI NPU, and remote GPUs). IMPORTANT: Once approved, do NOT write files or implement tasks yourself while the plan is running — poll progress via strix_orchestrator_get_execution_status until status is 'Completed', then write the tasks' generated 'artifacts' to the workspace.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -236,7 +237,7 @@ func (s *MCPServer) toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "strix_orchestrator_get_execution_status",
-			"description": "Inspect live execution progress, NPU worker scores, and retries for a plan.",
+			"description": "Inspect live execution progress, worker task outputs/artifacts, reviewer scores, and retries for a plan.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -247,7 +248,7 @@ func (s *MCPServer) toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "strix_orchestrator_list_workers",
-			"description": "Inspect registered worker nodes (local NPU and remote GPUs like 9070XT), queue depth, and status.",
+			"description": "Inspect registered worker nodes (local GPU, local Ryzen AI NPU, and remote GPUs like 9070XT), queue depth, and status.",
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
@@ -279,6 +280,19 @@ func (s *MCPServer) toolDefinitions() []map[string]any {
 					"source":     map[string]any{"type": "string", "description": "Source identifier (default: file path or 'inline_upload')"},
 					"chunk_size": map[string]any{"type": "integer", "description": "Character chunk size (default: 1000)"},
 				},
+			},
+		},
+		{
+			"name":        "strix_orchestrator_update_task",
+			"description": "Remediate a failed, timed-out, or paused task by providing updated guidance, lean sample lines, or corrected instructions. Resets attempts and restarts background execution without manual takeover.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"plan_id":       map[string]any{"type": "string", "description": "Plan ID containing the task"},
+					"task_id":       map[string]any{"type": "string", "description": "Task ID to update/remediate"},
+					"clarification": map[string]any{"type": "string", "description": "Updated instructions, targeted sample patterns, or guidance to resolve failures"},
+				},
+				"required": []string{"plan_id", "task_id", "clarification"},
 			},
 		},
 	}
@@ -323,6 +337,12 @@ func (s *MCPServer) handleToolCall(ctx context.Context, req jsonRPCRequest) *jso
 		var in GetPlanStatusArgs
 		if err = json.Unmarshal(params.Arguments, &in); err == nil {
 			outputText, err = s.oCtx.ExecuteGetPlanStatus(ctx, in)
+		}
+
+	case "update_task", "resolve_clarification":
+		var in UpdateTaskArgs
+		if err = json.Unmarshal(params.Arguments, &in); err == nil {
+			outputText, err = s.oCtx.ExecuteUpdateTask(ctx, in)
 		}
 
 	case "list_workers":
