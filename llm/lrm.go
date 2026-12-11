@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -290,12 +291,137 @@ func (e *LRMPersonaEngine) Triage(ctx context.Context, in TriageInput) (Remediat
 // Reviewer hat
 // ---------------------------------------------------------------------------
 
+// DecomposeEpic (Tech Lead hat) decomposes a single vertical-slice Epic into
+// Stories and atomic 5-Minute MR Tasks under the shared ProjectContract.
+func (e *LRMPersonaEngine) DecomposeEpic(ctx context.Context, in EpicDecompositionInput) (EpicSpec, error) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "## Plan\nTitle: %s\nObjective: %s\n", orNone(in.PlanTitle), orNone(in.PlanObjective))
+	if in.Contract.ModulePath != "" || len(in.Contract.PackageLayout) > 0 || len(in.Contract.Standards) > 0 {
+		b.WriteString("\n## Project Contract\n")
+		if in.Contract.ModulePath != "" {
+			fmt.Fprintf(&b, "Go Module Path: %s\n", in.Contract.ModulePath)
+		}
+		writeList(&b, "Package layout", in.Contract.PackageLayout)
+		writeList(&b, "Standards", in.Contract.Standards)
+	}
+	fmt.Fprintf(&b, "\n## Epic to Decompose\nID: %s\nTitle: %s\nDescription: %s\n",
+		orNone(in.Epic.ID), orNone(in.Epic.Title), orNone(in.Epic.Description))
+	if len(in.Capabilities) > 0 {
+		b.WriteString("\n## Registered task types\n")
+		for _, c := range in.Capabilities {
+			fmt.Fprintf(&b, "- %s: %s\n", c.TaskType, c.Description)
+		}
+	}
+	writeList(&b, "Existing task IDs (do NOT reuse; may be referenced in depends_on)", in.ExistingTaskIDs)
+
+	return wear(ctx, e, hatCall{
+		hat:      HatTechLead,
+		tag:      TagTechLead,
+		contract: contractEpic,
+		prompt:   b.String(),
+		meta:     map[string]string{MetaTitle: in.Epic.Title, MetaDirective: in.PlanObjective},
+	}, validateEpicSpec(in.Epic.ID, in.Epic.Title))
+}
+
+// ReconcileEpic (Tech Lead hat) performs a fast delta adjustment on a
+// speculatively pre-decomposed Epic N+1 when Epic N's actual files or exported
+// Go symbols diverged from expectations.
+func (e *LRMPersonaEngine) ReconcileEpic(ctx context.Context, in EpicReconcileInput) (EpicSpec, error) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Operation: fast delta reconcile for Epic %q.\n\n", orNone(in.DraftEpic.Title))
+	fmt.Fprintf(&b, "## Plan\nTitle: %s\nObjective: %s\n", orNone(in.PlanTitle), orNone(in.PlanObjective))
+	if in.Contract.ModulePath != "" || len(in.Contract.PackageLayout) > 0 || len(in.Contract.Standards) > 0 {
+		b.WriteString("\n## Project Contract\n")
+		if in.Contract.ModulePath != "" {
+			fmt.Fprintf(&b, "Go Module Path: %s\n", in.Contract.ModulePath)
+		}
+		writeList(&b, "Package layout", in.Contract.PackageLayout)
+		writeList(&b, "Standards", in.Contract.Standards)
+	}
+	if in.DriftReason != "" {
+		fmt.Fprintf(&b, "\n## Detected Drift\n%s\n", in.DriftReason)
+	}
+	writeList(&b, "Actual files produced by previous Epic", in.PrevEpicFiles)
+	if len(in.PrevEpicExports) > 0 {
+		b.WriteString("\n## Actual Go exports from previous Epic\n")
+		files := make([]string, 0, len(in.PrevEpicExports))
+		for f := range in.PrevEpicExports {
+			files = append(files, f)
+		}
+		sort.Strings(files)
+		for _, f := range files {
+			fmt.Fprintf(&b, "- %s: %s\n", f, strings.Join(in.PrevEpicExports[f], ", "))
+		}
+	}
+	if len(in.Capabilities) > 0 {
+		b.WriteString("\n## Registered task types\n")
+		for _, c := range in.Capabilities {
+			fmt.Fprintf(&b, "- %s: %s\n", c.TaskType, c.Description)
+		}
+	}
+	writeList(&b, "Existing task IDs (do NOT reuse; may be referenced in depends_on)", in.ExistingTaskIDs)
+	draftJSON, _ := json.MarshalIndent(in.DraftEpic, "", "  ")
+	fmt.Fprintf(&b, "\n## Draft Epic to Reconcile\n%s\n", truncate(string(draftJSON), 8000))
+	b.WriteString("\nMinimally adjust file paths, imports, symbol names, or depends_on in the Draft Epic so it aligns with the actual files/exports above while keeping every task atomic (5-Minute MR Rule).\n")
+
+	return wear(ctx, e, hatCall{
+		hat:      HatTechLead,
+		tag:      TagTechLead,
+		contract: contractEpic,
+		prompt:   b.String(),
+		meta:     map[string]string{MetaTitle: in.DraftEpic.Title, MetaDirective: in.PlanObjective},
+	}, validateEpicSpec(in.DraftEpic.ID, in.DraftEpic.Title))
+}
+
+func validateEpicSpec(defaultID, defaultTitle string) func(*EpicSpec) error {
+	return func(ep *EpicSpec) error {
+		if ep.ID == "" {
+			ep.ID = defaultID
+		}
+		if ep.Title == "" {
+			ep.Title = defaultTitle
+		}
+		if len(ep.Stories) == 0 {
+			return errors.New("epic must contain at least one story")
+		}
+		taskCount := 0
+		for i := range ep.Stories {
+			for j := range ep.Stories[i].Tasks {
+				ep.Stories[i].Tasks[j].TaskType = NormalizeTaskType(ep.Stories[i].Tasks[j].TaskType)
+			}
+			taskCount += len(ep.Stories[i].Tasks)
+		}
+		if taskCount == 0 {
+			return errors.New("epic must contain at least one task")
+		}
+		return nil
+	}
+}
+
 // Review validates a task output against its acceptance criteria.
 func (e *LRMPersonaEngine) Review(ctx context.Context, in ReviewInput) (ReviewVerdict, error) {
 	var b strings.Builder
-	fmt.Fprintf(&b, "## Plan objective\n%s\n\n## Location\nEpic: %s\nStory: %s\n\n## Task under review (attempt %d of %d)\n",
-		orNone(in.PlanObjective), orNone(in.EpicTitle), orNone(in.StoryTitle), in.Attempt, in.MaxAttempts)
+	fmt.Fprintf(&b, "## Plan objective\n%s\n", orNone(in.PlanObjective))
+	if in.ProjectContract.ModulePath != "" {
+		fmt.Fprintf(&b, "\n## Project Contract\nGo Module Path: %s\n", in.ProjectContract.ModulePath)
+		writeList(&b, "Standards", in.ProjectContract.Standards)
+	}
+	fmt.Fprintf(&b, "\n## Location\nEpic: %s\nStory: %s\n\n## Task under review (attempt %d of %d)\n",
+		orNone(in.EpicTitle), orNone(in.StoryTitle), in.Attempt, in.MaxAttempts)
 	writeTaskSpec(&b, in.Task)
+	if len(in.UpstreamExports) > 0 {
+		b.WriteString("\n## Upstream symbols already defined by prerequisite tasks (same-package/imported symbols — do NOT reject for referencing these without redefining them)\n")
+		files := make([]string, 0, len(in.UpstreamExports))
+		for f := range in.UpstreamExports {
+			files = append(files, f)
+		}
+		sort.Strings(files)
+		for _, f := range files {
+			if len(in.UpstreamExports[f]) > 0 {
+				fmt.Fprintf(&b, "- %s: %s\n", f, strings.Join(in.UpstreamExports[f], ", "))
+			}
+		}
+	}
 	writeList(&b, "Feedback given on previous attempts", in.PriorFeedback)
 	writeList(&b, "User clarifications", in.Clarifications)
 	fmt.Fprintf(&b, "\n## Worker output\n%s\n", orNone(in.Output))

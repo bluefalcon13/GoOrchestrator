@@ -164,7 +164,11 @@ func TestDraftAndApprovePlan_NonHijackGuidance(t *testing.T) {
 		}
 	}
 
-	approveOut, err := oCtx.ExecuteApprovePlan(context.Background(), ApprovePlanArgs{PlanID: "plan-test-123"})
+	waitFalse := false
+	approveOut, err := oCtx.ExecuteApprovePlan(context.Background(), ApprovePlanArgs{
+		PlanID:            "plan-test-123",
+		WaitForCompletion: &waitFalse,
+	})
 	if err != nil {
 		t.Fatalf("ExecuteApprovePlan failed: %v", err)
 	}
@@ -263,5 +267,259 @@ func TestExecuteUpdateTask_AndDraftPlanWithID(t *testing.T) {
 	}
 	if !strings.Contains(res, "TASK_002") || !strings.Contains(res, "plan-test-1") {
 		t.Errorf("unexpected output from ExecuteUpdateTask: %s", res)
+	}
+}
+
+func TestApprovePlan_BlocksUntilTerminalState(t *testing.T) {
+	eventCh := make(chan any, 8)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		polls := 0
+		for raw := range eventCh {
+			switch ev := raw.(type) {
+			case engine.SeedPlanEvent:
+				ev.ReplyCh <- engine.CommandResult{Success: true, Message: "ok", Data: ev.PlanID}
+			case engine.GetPlanQuery:
+				polls++
+				status := engine.PlanStatusRunning
+				if polls >= 2 {
+					status = engine.PlanStatusCompleted
+				}
+				ev.ReplyCh <- engine.GetPlanResult{
+					Found: true,
+					Plan: &engine.PlanNode{
+						ID:     ev.PlanID,
+						Title:  "Blocking Test",
+						Status: status,
+					},
+				}
+			}
+		}
+	}()
+	defer func() {
+		close(eventCh)
+		<-done
+	}()
+
+	oCtx := OrchestratorContext{EventCh: eventCh}
+	out, err := oCtx.ExecuteApprovePlan(context.Background(), ApprovePlanArgs{
+		PlanID:         "plan-blocking-1",
+		TimeoutSeconds: 10,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteApprovePlan failed: %v", err)
+	}
+	if !strings.Contains(out, "reached terminal state: Completed") {
+		t.Fatalf("expected terminal Completed message, got: %s", out)
+	}
+}
+
+func TestDraftPlan_AtomicityGate(t *testing.T) {
+	router := engine.NewWorkerRouter(llm.ModeMock)
+	reg := tasks.NewRegistry()
+	reg.Register("code_gen", tasks.NewCodeGenHandler(router))
+
+	eventCh := make(chan any, 8)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for raw := range eventCh {
+			if ev, ok := raw.(engine.StoreDraftPlanCommand); ok && ev.ReplyCh != nil {
+				ev.ReplyCh <- engine.CommandResult{Success: true, Message: "saved", Data: "plan-atomic-1"}
+			}
+		}
+	}()
+	defer func() {
+		close(eventCh)
+		<-done
+	}()
+
+	oCtx := OrchestratorContext{
+		EventCh:      eventCh,
+		WorkerRouter: router,
+		Registry:     reg,
+	}
+
+	// 1. Monolithic task should be rejected
+	_, err := oCtx.ExecuteDraftPlan(context.Background(), llm.PlanSpec{
+		Title:     "Monolith Rate Limiter",
+		Objective: "Build rate limiter",
+		Epics: []llm.EpicSpec{{
+			ID: "E1", Title: "E1",
+			Stories: []llm.StorySpec{{
+				ID: "E1.S1", Title: "S1",
+				Tasks: []llm.TaskSpec{{
+					ID:          "T1",
+					Title:       "Complete distributed rate-limiter HTTP middleware",
+					Description: "Build HTTP middleware with Redis backend, Prometheus metrics, config loader, and integration tests.",
+					TaskType:    "code_gen",
+				}},
+			}},
+		}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "5-Minute MR Rule") {
+		t.Fatalf("expected 5-Minute MR Rule atomicity rejection, got: %v", err)
+	}
+
+	// 2. Properly decomposed plan should succeed
+	out, err := oCtx.ExecuteDraftPlan(context.Background(), llm.PlanSpec{
+		Title:     "Atomic Rate Limiter",
+		Objective: "Build rate limiter",
+		Epics: []llm.EpicSpec{{
+			ID: "E1", Title: "E1",
+			Stories: []llm.StorySpec{{
+				ID: "E1.S1", Title: "S1",
+				Tasks: []llm.TaskSpec{
+					{ID: "T1", Title: "Redis store", Description: "Implement Redis store in store.go", TaskType: "code_gen", TargetFiles: []string{"store.go"}, EstimatedLines: 80},
+					{ID: "T2", Title: "HTTP middleware", Description: "Implement HTTP middleware in middleware.go", TaskType: "code_gen", DependsOn: []string{"T1"}, TargetFiles: []string{"middleware.go"}, EstimatedLines: 70},
+				},
+			}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("expected decomposed plan to pass, got: %v", err)
+	}
+	if !strings.Contains(out, "DRAFT PLAN CREATED") {
+		t.Fatalf("unexpected draft output: %s", out)
+	}
+}
+
+func TestApprovePlan_NonTerminalTimeoutReturnsCompactSummary(t *testing.T) {
+	eventCh := make(chan any, 8)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for raw := range eventCh {
+			switch ev := raw.(type) {
+			case engine.SeedPlanEvent:
+				ev.ReplyCh <- engine.CommandResult{Success: true, Message: "ok", Data: ev.PlanID}
+			case engine.GetPlanQuery:
+				ev.ReplyCh <- engine.GetPlanResult{
+					Found: true,
+					Plan: &engine.PlanNode{
+						ID:     ev.PlanID,
+						Title:  "Long Running Plan",
+						Status: engine.PlanStatusRunning,
+						Epics: []*engine.EpicNode{{
+							ID: "E1",
+							Stories: []*engine.StoryNode{{
+								ID: "S1",
+								Tasks: []*engine.TaskNode{
+									{ID: "TASK_001", Title: "Done", Status: engine.StatusCompleted, Attempts: 1, Artifacts: map[string]string{"a.go": "SECRET_ARTIFACT_BODY"}},
+									{ID: "TASK_002", Title: "Active", Status: engine.StatusRunning, Attempts: 1},
+								},
+							}},
+						}},
+					},
+				}
+			}
+		}
+	}()
+	defer func() {
+		close(eventCh)
+		<-done
+	}()
+
+	oCtx := OrchestratorContext{EventCh: eventCh}
+	out, err := oCtx.ExecuteApprovePlan(context.Background(), ApprovePlanArgs{
+		PlanID:         "plan-compact-1",
+		TimeoutSeconds: 1,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteApprovePlan failed: %v", err)
+	}
+	if strings.Contains(out, "SECRET_ARTIFACT_BODY") {
+		t.Fatalf("expected non-terminal summary to omit artifacts, got: %s", out)
+	}
+	for _, want := range []string{"ACTION REQUIRED", "strix_orchestrator_get_execution_status", "TASK_001 (Done): Completed", "TASK_002 (Active): Running"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in compact summary, got: %s", want, out)
+		}
+	}
+}
+
+func TestInferModulePathFromSpec(t *testing.T) {
+	spec := llm.PlanSpec{
+		Title: "",
+		Epics: []llm.EpicSpec{{
+			ID: "E1",
+			Stories: []llm.StorySpec{{
+				ID: "S1",
+				Tasks: []llm.TaskSpec{{
+					ID:          "TASK_001",
+					Description: "Initialize Go module 'ratelimiter' in go.mod and define Config.",
+				}},
+			}},
+		}},
+	}
+	if got := inferModulePathFromSpec(spec); got != "ratelimiter" {
+		t.Fatalf("expected inferred module_path 'ratelimiter', got %q", got)
+	}
+}
+
+func TestWireEntrypointDependencies(t *testing.T) {
+	spec := llm.PlanSpec{
+		Title: "KV Service",
+		Epics: []llm.EpicSpec{{
+			ID: "E1",
+			Stories: []llm.StorySpec{{
+				ID: "S1",
+				Tasks: []llm.TaskSpec{
+					{ID: "TASK_001", TaskType: "code_gen", TargetFiles: []string{"store/store.go"}},
+					{ID: "TASK_002", TaskType: "code_gen", TargetFiles: []string{"store/store_test.go"}, DependsOn: []string{"TASK_001"}},
+					{ID: "TASK_003", TaskType: "code_gen", TargetFiles: []string{"server/server.go"}},
+					{ID: "TASK_005", TaskType: "code_gen", TargetFiles: []string{"cmd/kv/main.go"}},
+				},
+			}},
+		}},
+	}
+	wireEntrypointDependencies(&spec)
+	got := spec.Epics[0].Stories[0].Tasks[3].DependsOn
+	if len(got) != 2 || got[0] != "TASK_001" || got[1] != "TASK_003" {
+		t.Fatalf("expected main.go DependsOn=[TASK_001 TASK_003], got %v", got)
+	}
+}
+
+func TestGetPlanStatus_ZeroWaitSecondsClampedToLongPoll(t *testing.T) {
+	eventCh := make(chan any, 8)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		polls := 0
+		for raw := range eventCh {
+			if ev, ok := raw.(engine.GetPlanQuery); ok {
+				polls++
+				status := engine.PlanStatusRunning
+				if polls >= 2 {
+					status = engine.PlanStatusCompleted
+				}
+				ev.ReplyCh <- engine.GetPlanResult{
+					Found: true,
+					Plan: &engine.PlanNode{
+						ID:     ev.PlanID,
+						Title:  "Long Poll Clamp",
+						Status: status,
+					},
+				}
+			}
+		}
+	}()
+	defer func() {
+		close(eventCh)
+		<-done
+	}()
+
+	oCtx := OrchestratorContext{EventCh: eventCh}
+	zero := 0
+	out, err := oCtx.ExecuteGetPlanStatus(context.Background(), GetPlanStatusArgs{
+		PlanID:      "plan-clamp-poll",
+		WaitSeconds: &zero,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteGetPlanStatus failed: %v", err)
+	}
+	if !strings.Contains(out, `"Completed"`) {
+		t.Fatalf("expected WaitSeconds=0 to long-poll until Completed, got: %s", out)
 	}
 }

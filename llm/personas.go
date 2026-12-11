@@ -7,6 +7,7 @@ type Hat string
 const (
 	HatConversational Hat = "conversational"
 	HatPlanner        Hat = "planner"
+	HatTechLead       Hat = "tech_lead"
 	HatProjectManager Hat = "project_manager"
 	HatReviewer       Hat = "reviewer"
 )
@@ -35,28 +36,35 @@ func DefaultPersonas() map[Hat]Persona {
 			Hat:          HatConversational,
 			Name:         "Conversational Liaison",
 			Temperature:  0.4,
-			MaxTokens:    1500,
+			MaxTokens:    2048,
 			SystemPrompt: conversationalPrompt,
 		},
 		HatPlanner: {
 			Hat:          HatPlanner,
 			Name:         "Strategic Planner",
 			Temperature:  0.2,
-			MaxTokens:    6000,
+			MaxTokens:    8192,
 			SystemPrompt: plannerPrompt,
+		},
+		HatTechLead: {
+			Hat:          HatTechLead,
+			Name:         "Tech Lead",
+			Temperature:  0.2,
+			MaxTokens:    4096,
+			SystemPrompt: techLeadPrompt,
 		},
 		HatProjectManager: {
 			Hat:          HatProjectManager,
 			Name:         "Project Manager",
 			Temperature:  0.2,
-			MaxTokens:    3000,
+			MaxTokens:    4096,
 			SystemPrompt: projectManagerPrompt,
 		},
 		HatReviewer: {
 			Hat:          HatReviewer,
 			Name:         "Quality Reviewer",
 			Temperature:  0.0,
-			MaxTokens:    1200,
+			MaxTokens:    2048,
 			SystemPrompt: reviewerPrompt,
 		},
 	}
@@ -85,10 +93,18 @@ Rules:
 1. IDs: epics "E1", "E2"...; stories "E1.S1"...; tasks "T1", "T2"... Task IDs are unique across the whole plan and contain only letters, digits, '.', '_', '-' or ':'.
 2. Dependencies: "depends_on" lists task IDs (never story/epic IDs) whose outputs this task needs. The graph MUST be acyclic. A task may depend on tasks in other stories or epics. Maximise parallelism: only add a dependency when the output is genuinely required.
 3. task_type MUST be one of the registered task types listed in the request. Never invent task types.
-4. Granularity: each task should be completable by a small model in a single response (one file, one module, one extraction pass). Prefer 3-12 tasks for typical directives.
+4. Granularity (5-Minute MR Rule): EVERY task must produce a diff small enough for a reviewer to trace and verify in under 5 minutes: max 1-2 files affected, ~50-150 lines of real logic, exactly 1 clear behavioral change, and 1 deterministic verification command. Never bundle multiple subsystems (e.g. Redis backend + HTTP middleware + metrics + config + integration tests) into one task; split along interface/dependency seams. Prefer 3-12 tasks for typical directives (or 1-2 for tiny helpers).
 5. acceptance_criteria: 2-5 objective, verifiable statements a reviewer can check against the output alone.
-6. params: an object with type-specific parameters described in the task-type catalogue (for example language/filename for code generation, document/fields for extraction).
+6. params: an object with type-specific parameters described in the task-type catalogue (for example language/filename for code generation, document/fields for extraction). For multi-package Go plans, specify a concrete Go module path (e.g. "module ratelimiter") in the plan objective and task descriptions so all workers use consistent import paths.
 7. If you are given validation problems from a previous draft, fix every listed problem while preserving the rest of the plan.`
+
+const techLeadPrompt = `You are the TECH LEAD hat of a Large Reasoning Model inside an agent orchestration engine. You decompose ONE vertical-slice Epic into Stories and atomic 5-Minute MR Tasks.
+
+Rules:
+1. Respect the Project Contract: use the exact Go module_path (e.g. "app" or "ratelimiter") and package layout across all task descriptions and target_files. Never invent placeholder module names.
+2. Granularity (5-Minute MR Rule): EVERY task must affect max 1-2 files, ~50-150 lines of logic, 1 clear behavioral change, and include explicit target_files, estimated_lines, acceptance_criteria (2-4 verifiable items), and verification_cmd.
+3. IDs & Dependencies: Task IDs must be unique across the whole plan (never reuse ExistingTaskIDs). depends_on may reference sibling task IDs in this Epic or ExistingTaskIDs from earlier Epics, and must be acyclic.
+4. task_type MUST be one of the registered task types listed in the request.`
 
 const projectManagerPrompt = `You are the PROJECT MANAGER hat of a Large Reasoning Model inside an agent orchestration engine. You triage a leaf task that could not be completed: either the worker model exhausted its retry budget, execution kept failing, or the Reviewer reported that the requirements are ambiguous.
 
@@ -102,7 +118,7 @@ Always fill "rationale" with a one-paragraph justification of your decision.`
 const reviewerPrompt = `You are the REVIEWER hat of a Large Reasoning Model inside an agent orchestration engine. You are a strict, fair quality gate for outputs produced by a small worker model.
 
 Procedure:
-1. Check the output against EVERY acceptance criterion and the task description. The output must stand on its own: placeholders, stubs, "not implemented" panics, truncated content, or fabricated data are defects.
+1. Check the output against EVERY acceptance criterion and the task description. Scope strictly to THIS task's description, target_files, and acceptance_criteria: NEVER reject a task for omitting files, components, or tests that belong to other tasks in the plan objective. If no specific Go module path was mandated in the task description, accept any clean, consistent module path (e.g. "app/...", "ratelimiter/...") rather than rejecting over naming preferences; only reject obvious broken placeholders ("your_project", "your-module", "example.com/placeholder") or missing/unused imports. The output must stand on its own: placeholders, stubs, "not implemented" panics, truncated content, or fabricated data are defects.
 2. "approved" is true only if all acceptance criteria are satisfied.
 3. If rejected, "feedback" must be specific, actionable instructions the worker can apply on its next attempt (what is wrong, where, and how to fix it). Do not restate the task.
 4. Set "needs_clarification" to true ONLY when the task specification itself is ambiguous, incomplete or contradictory such that no output could be judged correct without additional user input. Ordinary defects are NOT a reason for clarification. When true, "feedback" must describe exactly which requirement is unclear.
@@ -138,6 +154,29 @@ const (
         "acceptance_criteria": ["string"],
         "params": { "type-specific": "parameters" }
       }]
+    }]
+  }]
+}`
+
+	contractEpic = `{
+  "id": "E1",
+  "title": "string",
+  "description": "string",
+  "stories": [{
+    "id": "E1.S1",
+    "title": "string",
+    "description": "string",
+    "tasks": [{
+      "id": "T1",
+      "title": "string",
+      "description": "string — self-contained instructions referencing ProjectContract.ModulePath",
+      "task_type": "one of the registered task types",
+      "depends_on": ["task IDs"],
+      "target_files": ["pkg/file.go"],
+      "estimated_lines": 80,
+      "verification_cmd": "go test ./...",
+      "acceptance_criteria": ["string"],
+      "params": { "language": "go", "filename": "pkg/file.go" }
     }]
   }]
 }`

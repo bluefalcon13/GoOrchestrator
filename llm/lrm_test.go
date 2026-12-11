@@ -2,8 +2,13 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLRMPersonaEngine_MockFlow(t *testing.T) {
@@ -177,6 +182,179 @@ func TestParsePlanSpec_LeGarbage(t *testing.T) {
 	if spec.Epics[0].ID == "" || spec.Epics[0].Stories[0].ID == "" {
 		t.Errorf("expected auto-generated IDs for epics and stories, got Epic=%q Story=%q",
 			spec.Epics[0].ID, spec.Epics[0].Stories[0].ID)
+	}
+}
+
+func TestNewVLLMHTTPClient_InjectsEnableThinkingFalse(t *testing.T) {
+	var seenPostBody map[string]any
+	var seenGetModels bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
+			seenGetModels = true
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"data":[]}`))
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions" {
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &seenPostBody)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"choices":[]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	client := NewVLLMHTTPClient(5 * time.Second)
+
+	resp1, err := client.Get(srv.URL + "/v1/models")
+	if err != nil {
+		t.Fatalf("GET /v1/models failed: %v", err)
+	}
+	_ = resp1.Body.Close()
+	if !seenGetModels {
+		t.Fatalf("expected GET /v1/models to reach server")
+	}
+
+	resp2, err := client.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"default","messages":[]}`))
+	if err != nil {
+		t.Fatalf("POST /v1/chat/completions failed: %v", err)
+	}
+	_ = resp2.Body.Close()
+
+	kwargs, ok := seenPostBody["chat_template_kwargs"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected chat_template_kwargs map, got %T (%v)", seenPostBody["chat_template_kwargs"], seenPostBody)
+	}
+	if enableThinking, ok := kwargs["enable_thinking"].(bool); !ok || enableThinking {
+		t.Fatalf("expected enable_thinking=false, got %v", kwargs["enable_thinking"])
+	}
+}
+
+func TestParsePlanSpec_StringEstimatedLinesAndNestedEpics(t *testing.T) {
+	raw := `{
+		"title": "Rate Limiter",
+		"epics": [
+			{
+				"epics": [
+					{
+						"id": "E1",
+						"title": "Core",
+						"stories": [
+							{
+								"id": "S1",
+								"title": "Store",
+								"tasks": [
+									{
+										"id": "T1",
+										"title": "Redis Store",
+										"task_type": "code_gen",
+										"estimated_lines": "100",
+										"target_files": ["store.go"]
+									}
+								]
+							}
+						]
+					}
+				]
+			}
+		]
+	}`
+	spec, err := ParsePlanSpec(raw)
+	if err != nil {
+		t.Fatalf("ParsePlanSpec failed: %v", err)
+	}
+	if spec.TaskCount() != 1 {
+		t.Fatalf("expected 1 task, got %d", spec.TaskCount())
+	}
+	got := spec.Epics[0].Stories[0].Tasks[0]
+	if got.EstimatedLines != 100 {
+		t.Errorf("expected EstimatedLines=100, got %d", got.EstimatedLines)
+	}
+}
+
+func TestParsePlanSpec_ProjectContractAndDefaultModulePath(t *testing.T) {
+	raw := `{
+		"title": "Distributed Rate Limiter",
+		"project_contract": {
+			"module_path": "ratelimiter",
+			"package_layout": ["config", "limiter", "middleware"],
+			"standards": ["go test ./..."]
+		},
+		"epics": [{
+			"id": "E1",
+			"title": "Core",
+			"stories": [{"id": "S1", "title": "S1", "tasks": [{"id": "T1", "title": "T1", "task_type": "code_gen"}]}]
+		}]
+	}`
+	spec, err := ParsePlanSpec(raw)
+	if err != nil {
+		t.Fatalf("ParsePlanSpec failed: %v", err)
+	}
+	if spec.Contract.ModulePath != "ratelimiter" || len(spec.Contract.PackageLayout) != 3 {
+		t.Fatalf("expected project_contract preserved, got %+v", spec.Contract)
+	}
+	if got := DefaultModulePath("Distributed Rate-Limiter 2.0"); got != "distributedratelimiter20" {
+		t.Errorf("unexpected DefaultModulePath: %q", got)
+	}
+	if got := DefaultModulePath("!!!"); got != "app" {
+		t.Errorf("expected fallback 'app', got %q", got)
+	}
+}
+
+func TestParsePlanSpec_HoistsNestedEpicsFromStories(t *testing.T) {
+	raw := `{
+		"epics": [
+			{
+				"id": "EPIC_001",
+				"title": "Foundation",
+				"stories": [{"id": "STORY_001", "title": "S1", "tasks": [{"id": "TASK_001", "title": "T1", "task_type": "code_gen"}]}]
+			},
+			{
+				"id": "EPIC_002",
+				"title": "Storage",
+				"stories": [
+					{"id": "STORY_002", "title": "S2", "tasks": [{"id": "TASK_002", "title": "T2", "task_type": "code_gen"}]},
+					{
+						"id": "EPIC_003",
+						"title": "Middleware",
+						"stories": [{"id": "STORY_003", "title": "S3", "tasks": [{"id": "TASK_003", "title": "T3", "task_type": "code_gen"}]}],
+						"objective": "Build rate limiter",
+						"title": "Distributed Rate Limiter"
+					}
+				]
+			}
+		]
+	}`
+	spec, err := ParsePlanSpec(raw)
+	if err != nil {
+		t.Fatalf("ParsePlanSpec failed: %v", err)
+	}
+	if len(spec.Epics) != 3 {
+		t.Fatalf("expected 3 hoisted epics, got %d (%+v)", len(spec.Epics), spec.Epics)
+	}
+	if spec.TaskCount() != 3 {
+		t.Fatalf("expected 3 total tasks, got %d", spec.TaskCount())
+	}
+	if spec.Objective != "Build rate limiter" {
+		t.Errorf("expected hoisted objective, got %q", spec.Objective)
+	}
+}
+
+func TestParsePlanSpec_RejectsTruncatedTrailingPlanJSON(t *testing.T) {
+	raw := `{"epics":[{"id":"EPIC_001","stories":[{"id":"S1","tasks":[{"id":"T1","title":"Types","task_type":"code_gen"}]}],"title":"Distributed Redis Rate Limiter Implementation"}]}, "},{id": "EPIC_004", "stories": [{"id": "S4", "tasks": [{"id": "T4", "title": "Tests", "task_type": "code_gen"}]}]}],"objective":"Build rate limiter"}`
+	if _, err := ParsePlanSpec(raw); err == nil || !strings.Contains(err.Error(), "unexpected trailing plan content") {
+		t.Fatalf("expected truncated/malformed trailing plan JSON error, got: %v", err)
+	}
+}
+
+func TestNormalizeTaskType(t *testing.T) {
+	for _, alias := range []string{"", "code", "CODE", "testing", "go", "codegen"} {
+		if got := NormalizeTaskType(alias); got != "code_gen" {
+			t.Errorf("NormalizeTaskType(%q) = %q, want code_gen", alias, got)
+		}
 	}
 }
 

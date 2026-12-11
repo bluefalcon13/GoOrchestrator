@@ -5,19 +5,25 @@ import (
 	"encoding/json"
 	"strings"
 	"sync"
+
+	"go-orchestrator/llm"
 )
 
 // TaskInput carries the targeted local execution context for an individual leaf task.
 type TaskInput struct {
-	TaskID          string            `json:"task_id"`
-	Title           string            `json:"title"`
-	Description     string            `json:"description"`
-	TaskType        string            `json:"task_type"`
-	Params          json.RawMessage   `json:"params,omitempty"`
-	UpstreamOutputs map[string]string `json:"upstream_outputs,omitempty"` // taskID -> output content
-	Feedback        []string          `json:"feedback,omitempty"`         // prior reviewer retry feedback
-	Clarifications  []string          `json:"clarifications,omitempty"`   // prior user clarifications
-	Attempt         int               `json:"attempt"`
+	TaskID             string              `json:"task_id"`
+	Title              string              `json:"title"`
+	Description        string              `json:"description"`
+	TaskType           string              `json:"task_type"`
+	Params             json.RawMessage     `json:"params,omitempty"`
+	ProjectContract    llm.ProjectContract `json:"project_contract,omitempty"`
+	TargetFiles        []string            `json:"target_files,omitempty"`
+	AcceptanceCriteria []string            `json:"acceptance_criteria,omitempty"`
+	UpstreamOutputs    map[string]string   `json:"upstream_outputs,omitempty"` // taskID -> output content
+	UpstreamExports    map[string][]string `json:"upstream_exports,omitempty"` // file -> exported Go symbols
+	Feedback           []string            `json:"feedback,omitempty"`         // prior reviewer retry feedback
+	Clarifications     []string            `json:"clarifications,omitempty"`   // prior user clarifications
+	Attempt            int                 `json:"attempt"`
 }
 
 // TaskOutput is the result of executing a task.

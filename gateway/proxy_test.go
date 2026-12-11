@@ -427,11 +427,13 @@ func TestProxy_HistoricalThinking_Stripped(t *testing.T) {
 				"role":              "assistant",
 				"content":           histThought + answer,
 				"reasoning_content": "extra thinking metadata",
+				"reasoning":         "vllm gemma4 reasoning trace",
 			},
 			map[string]any{"role": "user", "content": "status check"},
 			map[string]any{
-				"role":    "assistant",
-				"content": lastThought + "in-flight response",
+				"role":      "assistant",
+				"content":   lastThought + "in-flight response",
+				"reasoning": "active vllm reasoning trace",
 			},
 		},
 	}
@@ -446,6 +448,9 @@ func TestProxy_HistoricalThinking_Stripped(t *testing.T) {
 	// Reasoning content should be stripped from historical assistant turn
 	if _, exists := histAsst["reasoning_content"]; exists {
 		t.Errorf("expected reasoning_content to be deleted from historical assistant turn")
+	}
+	if _, exists := histAsst["reasoning"]; exists {
+		t.Errorf("expected reasoning to be deleted from historical assistant turn")
 	}
 
 	// Historical content should contain only the answer
@@ -462,6 +467,9 @@ func TestProxy_HistoricalThinking_Stripped(t *testing.T) {
 	lastContent := lastAsst["content"].(string)
 	if !strings.Contains(lastContent, "<thought>") {
 		t.Errorf("expected last in-flight assistant message thought to be preserved")
+	}
+	if _, exists := lastAsst["reasoning"]; !exists {
+		t.Errorf("expected last in-flight assistant message reasoning to be preserved")
 	}
 }
 

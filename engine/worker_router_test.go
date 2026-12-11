@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -191,5 +192,203 @@ func TestWorkerRouter_BusyGPUSpillsOverToIdleNPU(t *testing.T) {
 	router.releaseWorker(first.ID)
 	router.releaseWorker(second.ID)
 	router.releaseWorker(third.ID)
+}
+
+func TestWorkerRouter_ReRegisterPreservesCounters(t *testing.T) {
+	router := NewWorkerRouter(llm.ModeMock)
+	_ = router.RegisterWorker(WorkerNode{
+		ID:          "desktop-9070xt",
+		Name:        "Desktop RX 9070 XT",
+		URL:         "http://172.30.0.1:8010",
+		Type:        "gpu",
+		MaxContext:  16384,
+		Concurrency: 2,
+	})
+
+	sel, err := router.SelectWorker(500)
+	if err != nil || sel.ID != "desktop-9070xt" {
+		t.Fatalf("expected desktop-9070xt, got %v (err=%v)", sel, err)
+	}
+
+	// Simulate 30s heartbeat re-registering the same worker while a job is active
+	_ = router.RegisterWorker(WorkerNode{
+		ID:          "desktop-9070xt",
+		Name:        "Desktop RX 9070 XT",
+		URL:         "http://172.30.0.1:8010",
+		Type:        "gpu",
+		MaxContext:  16384,
+		Concurrency: 2,
+	})
+
+	workers := router.ListWorkers()
+	if len(workers) != 1 {
+		t.Fatalf("expected 1 worker, got %d", len(workers))
+	}
+	if workers[0].ActiveJobs != 1 || workers[0].TotalJobs != 1 {
+		t.Fatalf("expected ActiveJobs=1 and TotalJobs=1 preserved, got active=%d total=%d", workers[0].ActiveJobs, workers[0].TotalJobs)
+	}
+	router.releaseWorker(sel.ID)
+}
+
+func TestWorkerRouter_EscalatesToLocalOnAttempt3(t *testing.T) {
+	router := NewWorkerRouter(llm.ModeMock, WorkerNode{
+		ID:          "gpu-local",
+		Name:        "Local 26B",
+		Type:        "gpu",
+		MaxContext:  131072,
+		Concurrency: 3,
+		Tags:        []string{"gpu", "local"},
+	})
+	_ = router.RegisterWorker(WorkerNode{
+		ID:          "desktop-9070xt",
+		Name:        "Remote 9070XT",
+		Type:        "gpu",
+		MaxContext:  16384,
+		Concurrency: 2,
+		Tags:        []string{"gpu", "remote"},
+	})
+
+	// Attempt 1 routes to desktop-9070xt (alphabetical tie-breaker)
+	if _, err := router.Complete(context.Background(), llm.CompletionRequest{
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: "hello"}},
+		Metadata: map[string]string{llm.MetaAttempt: "1"},
+	}); err != nil {
+		t.Fatalf("attempt 1 failed: %v", err)
+	}
+
+	// Attempt 3 escalates to gpu-local ("local" tag)
+	if _, err := router.Complete(context.Background(), llm.CompletionRequest{
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: "hello"}},
+		Metadata: map[string]string{llm.MetaAttempt: "3"},
+	}); err != nil {
+		t.Fatalf("attempt 3 failed: %v", err)
+	}
+
+	workers := router.ListWorkers()
+	counts := make(map[string]int64)
+	for _, w := range workers {
+		counts[w.ID] = w.TotalJobs
+	}
+	if counts["desktop-9070xt"] != 1 || counts["gpu-local"] != 1 {
+		t.Fatalf("expected desktop-9070xt=1 and gpu-local=1, got %v", counts)
+	}
+}
+
+func TestWorkerRouter_RemoteWeightBeatsAlphabeticalLocal(t *testing.T) {
+	router := NewWorkerRouter(llm.ModeMock)
+	_ = router.RegisterWorker(WorkerNode{
+		ID:          "a-gpu-local",
+		Name:        "Local 26B",
+		Type:        "gpu",
+		MaxContext:  131072,
+		Concurrency: 3,
+		Tags:        []string{"gpu", "local"},
+	})
+	_ = router.RegisterWorker(WorkerNode{
+		ID:          "z-remote-gpu",
+		Name:        "Remote 9070XT",
+		Type:        "gpu",
+		MaxContext:  16384,
+		Concurrency: 2,
+		Tags:        []string{"gpu", "remote"},
+	})
+
+	weights := make(map[string]float64)
+	for _, w := range router.ListWorkers() {
+		weights[w.ID] = w.Weight
+	}
+	if weights["a-gpu-local"] != 1.0 || weights["z-remote-gpu"] != 2.0 {
+		t.Fatalf("expected default weights a-gpu-local=1.0, z-remote-gpu=2.0, got %v", weights)
+	}
+
+	sel1, err := router.SelectWorker(500)
+	if err != nil || sel1.ID != "z-remote-gpu" {
+		t.Fatalf("expected select #1 on z-remote-gpu, got %v (err=%v)", sel1, err)
+	}
+	sel2, err := router.SelectWorker(500)
+	if err != nil || sel2.ID != "z-remote-gpu" {
+		t.Fatalf("expected select #2 on z-remote-gpu, got %v (err=%v)", sel2, err)
+	}
+	sel3, err := router.SelectWorker(500)
+	if err != nil || sel3.ID != "a-gpu-local" {
+		t.Fatalf("expected select #3 spillover to a-gpu-local, got %v (err=%v)", sel3, err)
+	}
+
+	router.releaseWorker(sel1.ID)
+	router.releaseWorker(sel2.ID)
+	router.releaseWorker(sel3.ID)
+
+	if _, err := router.Complete(context.Background(), llm.CompletionRequest{
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: "hello"}},
+		Metadata: map[string]string{llm.MetaAttempt: "3"},
+	}); err != nil {
+		t.Fatalf("attempt 3 escalation failed: %v", err)
+	}
+
+	var localJobs int64
+	for _, w := range router.ListWorkers() {
+		if w.ID == "a-gpu-local" {
+			localJobs = w.TotalJobs
+		}
+	}
+	if localJobs != 2 {
+		t.Fatalf("expected a-gpu-local TotalJobs=2 (1 spillover + 1 attempt 3 escalation), got %d", localJobs)
+	}
+}
+
+type failingLLMClient struct{ err error }
+
+func (f failingLLMClient) Complete(context.Context, llm.CompletionRequest) (llm.CompletionResponse, error) {
+	return llm.CompletionResponse{}, f.err
+}
+
+func TestWorkerRouter_RemoteUnreachableFailsOverToLocal(t *testing.T) {
+	router := NewWorkerRouter(llm.ModeMock)
+	_ = router.RegisterWorker(WorkerNode{
+		ID:          "desktop-9070xt",
+		Name:        "Remote 9070XT",
+		Type:        "gpu",
+		MaxContext:  16384,
+		Concurrency: 2,
+		Tags:        []string{"gpu", "remote"},
+	})
+	router.workers["desktop-9070xt"].SetClientForTest(failingLLMClient{err: errors.New("dial tcp 172.30.0.1:8010: connection refused")})
+
+	_ = router.RegisterWorker(WorkerNode{
+		ID:          "gpu-local",
+		Name:        "Local 26B",
+		Type:        "gpu",
+		MaxContext:  131072,
+		Concurrency: 3,
+		Tags:        []string{"gpu", "local"},
+	})
+	router.workers["gpu-local"].SetClientForTest(llm.NewMockClient("local-mock", 0))
+
+	resp, err := router.Complete(context.Background(), llm.CompletionRequest{
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: "hello"}},
+	})
+	if err != nil {
+		t.Fatalf("expected failover to gpu-local to succeed, got error: %v", err)
+	}
+	if resp.Model != "local-mock" {
+		t.Fatalf("expected failover response from local-mock, got %q", resp.Model)
+	}
+
+	var remoteStatus string
+	var localJobs int64
+	for _, w := range router.ListWorkers() {
+		if w.ID == "desktop-9070xt" {
+			remoteStatus = w.Status
+		}
+		if w.ID == "gpu-local" {
+			localJobs = w.TotalJobs
+		}
+	}
+	if remoteStatus != "offline" {
+		t.Fatalf("expected unreachable remote worker to be marked offline, got %q", remoteStatus)
+	}
+	if localJobs != 1 {
+		t.Fatalf("expected gpu-local TotalJobs=1, got %d", localJobs)
+	}
 }
 

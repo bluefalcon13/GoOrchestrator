@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -31,6 +32,7 @@ type OrchestratorContext struct {
 	WorkerRouter *engine.WorkerRouter
 	RAGClient    rag.Client
 	Registry     *tasks.Registry
+	LRM          *llm.LRMPersonaEngine
 }
 
 // ----------------------------------------------------------------------------
@@ -53,18 +55,22 @@ type IngestFileArgs struct {
 }
 
 type DraftPlanArgs struct {
-	PlanID    string         `json:"plan_id,omitempty" jsonschema:"Optional existing plan ID to revise or update in-place"`
-	Title     string         `json:"title" jsonschema:"Descriptive title of the plan"`
-	Objective string         `json:"objective" jsonschema:"Detailed directive or objective describing what to build or analyze"`
-	Epics     []llm.EpicSpec `json:"epics" jsonschema:"Hierarchical list of Epics, Stories, and Tasks forming an acyclic DAG. Tasks can be exploratory ('rag_index', 'rag_search', 'extract') or implementation ('code_gen')"`
+	PlanID          string              `json:"plan_id,omitempty" jsonschema:"Optional existing plan ID to revise or update in-place"`
+	Title           string              `json:"title" jsonschema:"Descriptive title of the plan"`
+	Objective       string              `json:"objective" jsonschema:"Detailed directive or objective describing what to build or analyze"`
+	ProjectContract llm.ProjectContract `json:"project_contract,omitempty" jsonschema:"Shared architectural contract (module_path, package_layout, standards)"`
+	Epics           []llm.EpicSpec      `json:"epics" jsonschema:"Hierarchical list of Epics, Stories, and Tasks forming an acyclic DAG. Tasks can be exploratory ('rag_index', 'rag_search', 'extract') or implementation ('code_gen')"`
 }
 
 type ApprovePlanArgs struct {
-	PlanID string `json:"plan_id" jsonschema:"Deterministic ID of the draft plan to approve for execution"`
+	PlanID            string `json:"plan_id" jsonschema:"Deterministic ID of the draft plan to approve for execution"`
+	WaitForCompletion *bool  `json:"wait_for_completion,omitempty" jsonschema:"Block until the plan reaches a terminal state (default: true)"`
+	TimeoutSeconds    int    `json:"timeout_seconds,omitempty" jsonschema:"Max seconds to wait for completion before returning current status (default: 240, max: 270)"`
 }
 
 type GetPlanStatusArgs struct {
-	PlanID string `json:"plan_id" jsonschema:"Deterministic ID of the plan to inspect"`
+	PlanID      string `json:"plan_id" jsonschema:"Deterministic ID of the plan to inspect"`
+	WaitSeconds *int   `json:"wait_seconds,omitempty" jsonschema:"Max seconds to long-poll if the plan is still running (default: 180, 0 for immediate snapshot)"`
 }
 
 type UpdateTaskArgs struct {
@@ -246,10 +252,116 @@ func resolveExistingPath(raw string) (string, bool) {
 	return "", false
 }
 
+var modulePathHintRE = regexp.MustCompile("(?i)\\bmodule\\s+['\"`]([a-zA-Z0-9._/-]+)['\"`]")
+
+func inferModulePathFromSpec(spec llm.PlanSpec) string {
+	for _, e := range spec.Epics {
+		for _, s := range e.Stories {
+			for _, t := range s.Tasks {
+				if m := modulePathHintRE.FindStringSubmatch(t.Description); len(m) == 2 {
+					return m[1]
+				}
+				for _, ac := range t.AcceptanceCriteria {
+					if m := modulePathHintRE.FindStringSubmatch(ac); len(m) == 2 {
+						return m[1]
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func wireEntrypointDependencies(spec *llm.PlanSpec) {
+	for i := range spec.Epics {
+		var libTaskIDs []string
+		for _, s := range spec.Epics[i].Stories {
+			for _, t := range s.Tasks {
+				if llm.NormalizeTaskType(t.TaskType) != "code_gen" || t.ID == "" {
+					continue
+				}
+				isMain := false
+				isTestOnly := len(t.TargetFiles) > 0
+				for _, tf := range t.TargetFiles {
+					base := strings.ToLower(filepath.Base(strings.TrimSpace(tf)))
+					if base == "main.go" {
+						isMain = true
+					}
+					if !strings.HasSuffix(base, "_test.go") {
+						isTestOnly = false
+					}
+				}
+				if !isMain && !isTestOnly {
+					libTaskIDs = append(libTaskIDs, t.ID)
+				}
+			}
+		}
+		if len(libTaskIDs) == 0 {
+			continue
+		}
+		for j := range spec.Epics[i].Stories {
+			for k := range spec.Epics[i].Stories[j].Tasks {
+				t := &spec.Epics[i].Stories[j].Tasks[k]
+				if len(t.DependsOn) > 0 || llm.NormalizeTaskType(t.TaskType) != "code_gen" {
+					continue
+				}
+				isMain := false
+				for _, tf := range t.TargetFiles {
+					if strings.EqualFold(filepath.Base(strings.TrimSpace(tf)), "main.go") {
+						isMain = true
+						break
+					}
+				}
+				if isMain {
+					for _, depID := range libTaskIDs {
+						if depID != t.ID {
+							t.DependsOn = append(t.DependsOn, depID)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 // ExecuteDraftPlan validates and registers a draft DAG plan awaiting approval.
 func (o OrchestratorContext) ExecuteDraftPlan(ctx context.Context, planSpec llm.PlanSpec) (string, error) {
+	if strings.TrimSpace(planSpec.Contract.ModulePath) == "" {
+		if inferred := inferModulePathFromSpec(planSpec); inferred != "" {
+			planSpec.Contract.ModulePath = inferred
+		} else {
+			planSpec.Contract.ModulePath = llm.DefaultModulePath(planSpec.Title)
+		}
+	}
+
+	// Staggered Planning: decompose Epic 0 synchronously if empty, and leave
+	// subsequent empty Epics deferred for 1-Epic Lookahead Pipelining during execution.
+	if o.LRM != nil && o.Registry != nil && len(planSpec.Epics) > 0 && countEpicTasks(planSpec.Epics[0]) == 0 {
+		capsMap := o.Registry.Capabilities()
+		capList := make([]llm.Capability, 0, len(capsMap))
+		for k, desc := range capsMap {
+			capList = append(capList, llm.Capability{TaskType: k, Description: desc})
+		}
+		decomposed, err := o.LRM.DecomposeEpic(ctx, llm.EpicDecompositionInput{
+			PlanTitle:     planSpec.Title,
+			PlanObjective: planSpec.Objective,
+			Contract:      planSpec.Contract,
+			Epic:          planSpec.Epics[0],
+			Capabilities:  capList,
+		})
+		if err != nil {
+			return "", fmt.Errorf("tech lead decomposition failed for epic %q: %w", planSpec.Epics[0].ID, err)
+		}
+		planSpec.Epics[0] = decomposed
+	}
+
+	wireEntrypointDependencies(&planSpec)
+
 	if _, err := engine.ValidatePlanSpec(planSpec, o.Registry); err != nil {
 		return "", fmt.Errorf("plan validation failed: %w", err)
+	}
+	if violations := engine.CheckPlanAtomicity(planSpec); len(violations) > 0 {
+		return "", engine.FormatAtomicityError(violations)
 	}
 
 	replyCh := make(chan engine.CommandResult, 1)
@@ -280,7 +392,9 @@ func (o OrchestratorContext) ExecuteDraftPlan(ctx context.Context, planSpec llm.
 	), nil
 }
 
-// ExecuteApprovePlan moves a drafted plan into active DAG execution.
+// ExecuteApprovePlan moves a drafted plan into active DAG execution and, by default,
+// blocks until the plan reaches a terminal state (Completed, Failed, AwaitingClarification, Blocked, Paused)
+// or the wait timeout elapses.
 func (o OrchestratorContext) ExecuteApprovePlan(ctx context.Context, in ApprovePlanArgs) (string, error) {
 	planID := strings.TrimSpace(in.PlanID)
 	if planID == "" {
@@ -298,36 +412,189 @@ func (o OrchestratorContext) ExecuteApprovePlan(ctx context.Context, in ApproveP
 	if !cmdRes.Success {
 		return "", fmt.Errorf("approval failed: %s", cmdRes.Message)
 	}
+	if resolvedID, ok := cmdRes.Data.(string); ok && resolvedID != "" {
+		planID = resolvedID
+	}
 
-	return fmt.Sprintf(
-		"Plan %s APPROVED and now executing autonomously in the background on the Strix Orchestrator worker fleet (GPU/NPU).\n"+
-			"IMPORTANT: Do NOT write code, create files, or execute these tasks locally yourself while the plan is running — the orchestrator workers are already executing and reviewing them.\n"+
-			"Poll progress via strix_orchestrator_get_execution_status (ADK: get_plan_status) with plan_id=%q until the plan status reaches 'Completed', then write the synthesized files from each task's 'artifacts' map into the local workspace.",
-		planID, planID,
-	), nil
+	waitForCompletion := true
+	if in.WaitForCompletion != nil {
+		waitForCompletion = *in.WaitForCompletion
+	}
+	if !waitForCompletion {
+		return fmt.Sprintf(
+			"Plan %s APPROVED and now executing autonomously in the background on the Strix Orchestrator worker fleet (GPU/NPU).\n"+
+				"IMPORTANT: Do NOT write code, create files, or execute these tasks locally yourself while the plan is running — the orchestrator workers are already executing and reviewing them.\n"+
+				"Poll progress via strix_orchestrator_get_execution_status (ADK: get_plan_status) with plan_id=%q until the plan status reaches 'Completed', then write the synthesized files from each task's 'artifacts' map into the local workspace.",
+			planID, planID,
+		), nil
+	}
+
+	timeoutSec := in.TimeoutSeconds
+	if timeoutSec <= 0 {
+		timeoutSec = 240
+	}
+	if timeoutSec > 270 {
+		timeoutSec = 270
+	}
+
+	plan, err := o.waitForPlanStatus(ctx, planID, time.Duration(timeoutSec)*time.Second)
+	if err != nil {
+		return "", err
+	}
+	if isTerminalPlanStatus(plan.Status) {
+		if plan.Status != engine.PlanStatusCompleted {
+			return formatFailedOrPausedPlanSummary(plan), nil
+		}
+		outBytes, _ := json.MarshalIndent(plan, "", "  ")
+		return fmt.Sprintf("Plan %s reached terminal state: %s\n%s", planID, plan.Status, string(outBytes)), nil
+	}
+	return formatRunningPlanSummary(plan, timeoutSec), nil
 }
 
-// ExecuteGetPlanStatus returns a JSON snapshot of a plan's live execution state.
+// ExecuteGetPlanStatus returns a JSON snapshot of a plan's live execution state,
+// long-polling up to WaitSeconds (default 180s) if the plan is still active.
 func (o OrchestratorContext) ExecuteGetPlanStatus(ctx context.Context, in GetPlanStatusArgs) (string, error) {
 	planID := strings.TrimSpace(in.PlanID)
 	if planID == "" {
 		return "", fmt.Errorf("plan_id is required")
 	}
 
-	replyCh := make(chan engine.GetPlanResult, 1)
-	if err := o.sendEvent(ctx, engine.GetPlanQuery{PlanID: planID, ReplyCh: replyCh}); err != nil {
-		return "", err
+	waitSec := 180
+	if in.WaitSeconds != nil {
+		if *in.WaitSeconds <= 0 {
+			waitSec = 180
+		} else if *in.WaitSeconds < 30 {
+			waitSec = 30
+		} else if *in.WaitSeconds > 240 {
+			waitSec = 240
+		} else {
+			waitSec = *in.WaitSeconds
+		}
 	}
-	res, err := waitReply(ctx, replyCh)
+
+	plan, err := o.waitForPlanStatus(ctx, planID, time.Duration(waitSec)*time.Second)
 	if err != nil {
 		return "", err
 	}
+	if !isTerminalPlanStatus(plan.Status) {
+		return formatRunningPlanSummary(plan, waitSec), nil
+	}
+	if plan.Status != engine.PlanStatusCompleted {
+		return formatFailedOrPausedPlanSummary(plan), nil
+	}
+	outBytes, _ := json.MarshalIndent(plan, "", "  ")
+	return string(outBytes), nil
+}
+
+func formatRunningPlanSummary(plan *engine.PlanNode, waitedSec int) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Plan %s is still %s after %ds.\n", plan.ID, plan.Status, waitedSec)
+	sb.WriteString("Task progress (artifacts omitted until plan completes):\n")
+	for _, epic := range plan.Epics {
+		for _, story := range epic.Stories {
+			for _, task := range story.Tasks {
+				fmt.Fprintf(&sb, "- %s (%s): %s (attempts=%d)\n", task.ID, task.Title, task.Status, task.Attempts)
+			}
+		}
+	}
+	fmt.Fprintf(&sb,
+		"ACTION REQUIRED: Execution is NOT finished. Do NOT summarize or conclude yet. "+
+			"Call strix_orchestrator_get_execution_status(plan_id=%q, wait_seconds=180) now to continue waiting until status reaches 'Completed'.",
+		plan.ID,
+	)
+	return sb.String()
+}
+
+func formatFailedOrPausedPlanSummary(plan *engine.PlanNode) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Plan %s reached terminal state: %s (artifacts omitted).\n", plan.ID, plan.Status)
+	for _, epic := range plan.Epics {
+		for _, story := range epic.Stories {
+			for _, task := range story.Tasks {
+				fmt.Fprintf(&sb, "- %s (%s): %s (attempts=%d)\n", task.ID, task.Title, task.Status, task.Attempts)
+				if task.LastError != "" {
+					fmt.Fprintf(&sb, "  last_error: %s\n", task.LastError)
+				}
+				if len(task.FeedbackHistory) > 0 {
+					fmt.Fprintf(&sb, "  last_feedback: %s\n", task.FeedbackHistory[len(task.FeedbackHistory)-1])
+				}
+				if task.PendingQuestion != "" {
+					fmt.Fprintf(&sb, "  pending_question: %s\n", task.PendingQuestion)
+				}
+			}
+		}
+	}
+	fmt.Fprintf(&sb, "Use strix_orchestrator_update_task(plan_id=%q, task_id=..., clarification=...) to remediate any failed/paused task, then poll with strix_orchestrator_get_execution_status.", plan.ID)
+	return sb.String()
+}
+
+func countEpicTasks(ep llm.EpicSpec) int {
+	n := 0
+	for _, s := range ep.Stories {
+		n += len(s.Tasks)
+	}
+	return n
+}
+
+func isTerminalPlanStatus(st engine.PlanStatus) bool {
+	switch st {
+	case engine.PlanStatusCompleted,
+		engine.PlanStatusFailed,
+		engine.PlanStatusAwaitingClarification,
+		engine.PlanStatusBlocked,
+		engine.PlanStatusPaused:
+		return true
+	default:
+		return false
+	}
+}
+
+func (o OrchestratorContext) queryPlanOnce(ctx context.Context, planID string) (*engine.PlanNode, error) {
+	replyCh := make(chan engine.GetPlanResult, 1)
+	if err := o.sendEvent(ctx, engine.GetPlanQuery{PlanID: planID, ReplyCh: replyCh}); err != nil {
+		return nil, err
+	}
+	res, err := waitReply(ctx, replyCh)
+	if err != nil {
+		return nil, err
+	}
 	if !res.Found {
-		return "", fmt.Errorf("plan %q not found", planID)
+		return nil, fmt.Errorf("plan %q not found", planID)
+	}
+	return res.Plan, nil
+}
+
+func (o OrchestratorContext) waitForPlanStatus(ctx context.Context, planID string, maxWait time.Duration) (*engine.PlanNode, error) {
+	plan, err := o.queryPlanOnce(ctx, planID)
+	if err != nil {
+		return nil, err
+	}
+	if isTerminalPlanStatus(plan.Status) || maxWait <= 0 {
+		return plan, nil
 	}
 
-	outBytes, _ := json.MarshalIndent(res.Plan, "", "  ")
-	return string(outBytes), nil
+	deadline := time.NewTimer(maxWait)
+	defer deadline.Stop()
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return plan, ctx.Err()
+		case <-deadline.C:
+			return plan, nil
+		case <-ticker.C:
+			latest, qErr := o.queryPlanOnce(ctx, planID)
+			if qErr != nil {
+				return plan, qErr
+			}
+			plan = latest
+			if isTerminalPlanStatus(plan.Status) {
+				return plan, nil
+			}
+		}
+	}
 }
 
 // ExecuteListWorkers returns a JSON snapshot of registered worker nodes.
@@ -404,6 +671,7 @@ func NewDraftPlanTool(oCtx OrchestratorContext) (tool.Tool, error) {
 			ID:        strings.TrimSpace(in.PlanID),
 			Title:     in.Title,
 			Objective: in.Objective,
+			Contract:  in.ProjectContract,
 			Epics:     in.Epics,
 		})
 	})

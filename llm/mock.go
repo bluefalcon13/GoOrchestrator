@@ -68,6 +68,8 @@ func (m *MockClient) Complete(ctx context.Context, req CompletionRequest) (Compl
 		content = mustJSON(mockClarify(meta))
 	case TagPlanner:
 		content = mustJSON(mockPlan(meta))
+	case TagTechLead:
+		content = mustJSON(mockTechLead(meta))
 	case TagProjectManager:
 		content = mustJSON(mockTriage(meta))
 	case TagReviewer:
@@ -323,6 +325,41 @@ func mockTriage(meta map[string]string) Remediation {
 		Explanation: fmt.Sprintf("Task %s (%q) could not be accepted because %s", id, title, why),
 		Question: fmt.Sprintf("To finish %q, please specify the exact expected behaviour: what input it receives, what it must "+
 			"return, and how edge cases (empty or invalid input) should be handled.", title),
+	}
+}
+
+func mockTechLead(meta map[string]string) EpicSpec {
+	title := strings.TrimSpace(meta[MetaTitle])
+	if title == "" {
+		title = "Next Epic"
+	}
+	slug := exportedIdent(title)
+	if slug == "" {
+		slug = "Next"
+	}
+	taskID := "TL_" + slug + "_T1"
+	params := json.RawMessage(mustJSON(map[string]string{
+		"language": "go",
+		"filename": "next_feature.go",
+		"package":  "app",
+	}))
+	return EpicSpec{
+		Title: title,
+		Stories: []StorySpec{{
+			ID:    "S_" + slug,
+			Title: title + " Story",
+			Tasks: []TaskSpec{{
+				ID:                 taskID,
+				Title:              "Implement " + title,
+				Description:        "Implement " + title + " in next_feature.go.",
+				TaskType:           "code_gen",
+				TargetFiles:        []string{"next_feature.go"},
+				EstimatedLines:     45,
+				VerificationCmd:    "go test ./...",
+				AcceptanceCriteria: []string{"Compiles as valid Go", "Matches project contract"},
+				Params:             params,
+			}},
+		}},
 	}
 }
 

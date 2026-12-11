@@ -3,6 +3,7 @@ package llm
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -19,6 +20,9 @@ type TaskSpec struct {
 	TaskType           string          `json:"task_type"`
 	DependsOn          []string        `json:"depends_on,omitempty"`
 	AcceptanceCriteria []string        `json:"acceptance_criteria,omitempty"`
+	TargetFiles        []string        `json:"target_files,omitempty"`
+	EstimatedLines     int             `json:"estimated_lines,omitempty"`
+	VerificationCmd    string          `json:"verification_cmd,omitempty"`
 	Params             json.RawMessage `json:"params,omitempty"`
 }
 
@@ -38,27 +42,68 @@ type EpicSpec struct {
 	Stories     []StorySpec `json:"stories"`
 }
 
+// ProjectContract defines shared architectural invariants across all Epics and Tasks.
+type ProjectContract struct {
+	ModulePath    string   `json:"module_path,omitempty"`
+	PackageLayout []string `json:"package_layout,omitempty"`
+	Standards     []string `json:"standards,omitempty"`
+}
+
+// DefaultModulePath derives a clean, lowercase Go module path from a plan title.
+func DefaultModulePath(title string) string {
+	var sb strings.Builder
+	for _, r := range strings.ToLower(title) {
+		if r >= 'a' && r <= 'z' {
+			sb.WriteRune(r)
+		} else if r >= '0' && r <= '9' && sb.Len() > 0 {
+			sb.WriteRune(r)
+		}
+		if sb.Len() >= 24 {
+			break
+		}
+	}
+	if sb.Len() == 0 {
+		return "app"
+	}
+	return sb.String()
+}
+
 // PlanSpec is the complete hierarchical plan document.
 type PlanSpec struct {
-	ID        string     `json:"id,omitempty"`
-	Title     string     `json:"title"`
-	Objective string     `json:"objective,omitempty"`
-	Epics     []EpicSpec `json:"epics"`
+	ID        string          `json:"id,omitempty"`
+	Title     string          `json:"title"`
+	Objective string          `json:"objective,omitempty"`
+	Contract  ProjectContract `json:"project_contract,omitempty"`
+	Epics     []EpicSpec      `json:"epics"`
 }
 
 func (t *TaskSpec) UnmarshalJSON(data []byte) error {
 	type Alias TaskSpec
 	aux := struct {
 		*Alias
-		TaskID     string `json:"task_id"`
-		TaskName   string `json:"task_name"`
-		Name       string `json:"name"`
-		Identifier string `json:"identifier"`
+		TaskID         string          `json:"task_id"`
+		TaskName       string          `json:"task_name"`
+		Name           string          `json:"name"`
+		Identifier     string          `json:"identifier"`
+		EstimatedLines json.RawMessage `json:"estimated_lines"`
 	}{
 		Alias: (*Alias)(t),
 	}
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
+	}
+	if len(aux.EstimatedLines) > 0 && string(aux.EstimatedLines) != "null" {
+		var n int
+		if err := json.Unmarshal(aux.EstimatedLines, &n); err == nil {
+			t.EstimatedLines = n
+		} else {
+			var s string
+			if err := json.Unmarshal(aux.EstimatedLines, &s); err == nil {
+				if parsed, convErr := strconv.Atoi(strings.TrimSpace(s)); convErr == nil {
+					t.EstimatedLines = parsed
+				}
+			}
+		}
 	}
 	if t.ID == "" {
 		if aux.TaskID != "" {
@@ -153,6 +198,18 @@ func ParsePlanSpec(raw string) (PlanSpec, error) {
 		return PlanSpec{}, fmt.Errorf("malformed plan JSON: %w", err)
 	}
 
+	if idx := strings.Index(raw, cleanJSON); idx >= 0 {
+		rem := strings.TrimSpace(raw[idx+len(cleanJSON):])
+		rem = strings.TrimSpace(strings.TrimPrefix(rem, "```"))
+		if rem != "" {
+			for _, marker := range []string{`"epics"`, `"stories"`, `"tasks"`, `"target_files"`, `"objective"`, `"project_contract"`, `{"id":`, `,{`} {
+				if strings.Contains(rem, marker) {
+					return PlanSpec{}, fmt.Errorf("malformed/truncated plan JSON: unexpected trailing plan content after first JSON object (check braces/commas and resubmit complete JSON)")
+				}
+			}
+		}
+	}
+
 	var rawMap map[string]any
 	if err := json.Unmarshal([]byte(cleanJSON), &rawMap); err == nil {
 		// Unwrap {"plan": ...}, {"plan_spec": ...}, {"spec": ...}, etc.
@@ -173,6 +230,24 @@ func ParsePlanSpec(raw string) (PlanSpec, error) {
 		// Normalize epics, stories, and tasks
 		taskSeq := 1
 		if epicsRaw, ok := rawMap["epics"].([]any); ok {
+			// Flatten accidental {"epics": [{"epics": [...]}]} nesting
+			var flatEpics []any
+			for _, eRaw := range epicsRaw {
+				if eMap, ok := eRaw.(map[string]any); ok {
+					if nestedEpics, hasNested := eMap["epics"].([]any); hasNested && len(nestedEpics) > 0 {
+						_, hasStories := eMap["stories"]
+						_, hasTasks := eMap["tasks"]
+						if !hasStories && !hasTasks {
+							flatEpics = append(flatEpics, nestedEpics...)
+							continue
+						}
+					}
+				}
+				flatEpics = append(flatEpics, eRaw)
+			}
+			epicsRaw = hoistNestedEpics(flatEpics, rawMap)
+			rawMap["epics"] = epicsRaw
+
 			for i, eRaw := range epicsRaw {
 				if eMap, ok := eRaw.(map[string]any); ok {
 					if _, hasID := eMap["id"]; !hasID {
@@ -258,21 +333,88 @@ func ParsePlanSpec(raw string) (PlanSpec, error) {
 		for j := range spec.Epics[i].Stories {
 			for k := range spec.Epics[i].Stories[j].Tasks {
 				t := &spec.Epics[i].Stories[j].Tasks[k]
-				tt := strings.ToLower(strings.TrimSpace(t.TaskType))
-				switch tt {
-				case "", "code", "coding", "code_generation", "codegen":
-					t.TaskType = "code_gen"
-				case "extract", "text", "text_extraction", "report", "markdown":
-					t.TaskType = "text_extract"
-				case "rag_query", "rag", "query", "search", "rag-query", "rag-search":
-					t.TaskType = "rag_search"
-				case "ingest", "index", "rag_ingest", "rag-index", "indexing":
-					t.TaskType = "rag_index"
-				}
+				t.TaskType = NormalizeTaskType(t.TaskType)
 			}
 		}
 	}
 	return spec, nil
+}
+
+// NormalizeTaskType canonicalizes approximate LLM task_type aliases to
+// registered handler names ("code_gen", "text_extract", "rag_search", "rag_index").
+func NormalizeTaskType(raw string) string {
+	tt := strings.ToLower(strings.TrimSpace(raw))
+	switch tt {
+	case "", "code", "coding", "code_generation", "codegen", "go", "test", "testing":
+		return "code_gen"
+	case "extract", "text", "text_extraction", "report", "markdown":
+		return "text_extract"
+	case "rag_query", "rag", "query", "search", "rag-query", "rag-search":
+		return "rag_search"
+	case "ingest", "index", "rag_ingest", "rag-index", "indexing":
+		return "rag_index"
+	default:
+		return tt
+	}
+}
+
+// hoistNestedEpics recovers from LLM schema hallucinations where an Epic
+// object (having "stories" and no "tasks") is accidentally nested inside another
+// Epic's "stories" array, or where root metadata ("title", "objective",
+// "project_contract") is nested inside an epic/story wrapper.
+func hoistNestedEpics(epics []any, root map[string]any) []any {
+	var result []any
+	var hoistFromStories func(stories []any) (kept []any, hoisted []any)
+	hoistFromStories = func(stories []any) ([]any, []any) {
+		var kept, hoisted []any
+		for _, sRaw := range stories {
+			sMap, ok := sRaw.(map[string]any)
+			if !ok {
+				kept = append(kept, sRaw)
+				continue
+			}
+			for _, k := range []string{"title", "objective", "project_contract"} {
+				if _, hasRoot := root[k]; !hasRoot {
+					if v, has := sMap[k]; has {
+						root[k] = v
+					}
+				}
+			}
+			nestedStories, hasNestedStories := sMap["stories"].([]any)
+			_, hasTasks := sMap["tasks"]
+			if hasNestedStories && len(nestedStories) > 0 && !hasTasks {
+				childKept, childHoisted := hoistFromStories(nestedStories)
+				sMap["stories"] = childKept
+				hoisted = append(hoisted, sMap)
+				hoisted = append(hoisted, childHoisted...)
+				continue
+			}
+			kept = append(kept, sMap)
+		}
+		return kept, hoisted
+	}
+
+	for _, eRaw := range epics {
+		eMap, ok := eRaw.(map[string]any)
+		if !ok {
+			result = append(result, eRaw)
+			continue
+		}
+		for _, k := range []string{"title", "objective", "project_contract"} {
+			if _, hasRoot := root[k]; !hasRoot {
+				if v, has := eMap[k]; has {
+					root[k] = v
+				}
+			}
+		}
+		result = append(result, eMap)
+		if stories, ok := eMap["stories"].([]any); ok {
+			kept, hoisted := hoistFromStories(stories)
+			eMap["stories"] = kept
+			result = append(result, hoisted...)
+		}
+	}
+	return result
 }
 
 // TaskCount returns the number of leaf tasks in the plan.
@@ -398,15 +540,41 @@ type PlanningInput struct {
 
 // ReviewInput is the Reviewer hat's input.
 type ReviewInput struct {
-	PlanObjective  string
-	EpicTitle      string
-	StoryTitle     string
-	Task           TaskSpec
-	Attempt        int
-	MaxAttempts    int
-	Output         string
-	PriorFeedback  []string
-	Clarifications []string
+	PlanObjective   string
+	ProjectContract ProjectContract
+	EpicTitle       string
+	StoryTitle      string
+	Task            TaskSpec
+	Attempt         int
+	MaxAttempts     int
+	Output          string
+	PriorFeedback   []string
+	Clarifications  []string
+	UpstreamExports map[string][]string
+}
+
+// EpicDecompositionInput is the Tech Lead hat's input for decomposing one vertical-slice Epic.
+type EpicDecompositionInput struct {
+	PlanTitle       string
+	PlanObjective   string
+	Contract        ProjectContract
+	Epic            EpicSpec
+	Capabilities    []Capability
+	ExistingTaskIDs []string
+}
+
+// EpicReconcileInput is the Tech Lead hat's input for fast delta reconciliation
+// of a speculatively decomposed Epic N+1 when Epic N's actual outputs diverged.
+type EpicReconcileInput struct {
+	PlanTitle       string
+	PlanObjective   string
+	Contract        ProjectContract
+	PrevEpicExports map[string][]string
+	PrevEpicFiles   []string
+	DriftReason     string
+	DraftEpic       EpicSpec
+	Capabilities    []Capability
+	ExistingTaskIDs []string
 }
 
 // TriageInput is the Project Manager hat's input.

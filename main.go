@@ -44,9 +44,10 @@ func main() {
 
 	// 1. Model Backend via ADK OpenAI Connector (Points to vLLM on :8000)
 	lrmModel, err := openaimodel.NewModel(ctx, "default", &openaimodel.ClientConfig{
-		APIKey:  "local", // Prevents fallback to host OPENAI_API_KEY env var
-		BaseURL: *lrmURL + "/v1",
-		API:     openaimodel.APIChatCompletions,
+		APIKey:     "local", // Prevents fallback to host OPENAI_API_KEY env var
+		BaseURL:    *lrmURL + "/v1",
+		HTTPClient: llm.NewVLLMHTTPClient(300 * time.Second),
+		API:        openaimodel.APIChatCompletions,
 	})
 	if err != nil {
 		log.Fatalf("Failed to initialize ADK LRM model: %v", err)
@@ -117,6 +118,7 @@ func main() {
 		WorkerRouter: workerRouter,
 		RAGClient:    ragClient,
 		Registry:     registry,
+		LRM:          lrm,
 	}
 	tools, err := orchagent.BuildTools(oCtx)
 	if err != nil {

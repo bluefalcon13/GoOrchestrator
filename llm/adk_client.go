@@ -1,8 +1,12 @@
 package llm
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"time"
 
@@ -10,6 +14,68 @@ import (
 	"google.golang.org/adk/v2/model/openaimodel"
 	"google.golang.org/genai"
 )
+
+// noThinkingRoundTripper injects chat_template_kwargs.enable_thinking=false on
+// /chat/completions POST requests so vLLM Gemma 4 does not exhaust max_tokens
+// on reasoning traces before emitting structured JSON output.
+type noThinkingRoundTripper struct {
+	base http.RoundTripper
+}
+
+func (rt *noThinkingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := rt.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	if req.Method != http.MethodPost || !strings.HasSuffix(req.URL.Path, "/chat/completions") || req.Body == nil {
+		return base.RoundTrip(req)
+	}
+
+	raw, err := io.ReadAll(req.Body)
+	_ = req.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
+		cloned := req.Clone(req.Context())
+		cloned.Body = io.NopCloser(bytes.NewReader(raw))
+		cloned.ContentLength = int64(len(raw))
+		return base.RoundTrip(cloned)
+	}
+
+	kwargs, ok := body["chat_template_kwargs"].(map[string]any)
+	if !ok || kwargs == nil {
+		kwargs = make(map[string]any)
+	}
+	if _, exists := kwargs["enable_thinking"]; !exists {
+		kwargs["enable_thinking"] = false
+	}
+	body["chat_template_kwargs"] = kwargs
+
+	out, err := json.Marshal(body)
+	if err != nil {
+		cloned := req.Clone(req.Context())
+		cloned.Body = io.NopCloser(bytes.NewReader(raw))
+		cloned.ContentLength = int64(len(raw))
+		return base.RoundTrip(cloned)
+	}
+
+	cloned := req.Clone(req.Context())
+	cloned.Body = io.NopCloser(bytes.NewReader(out))
+	cloned.ContentLength = int64(len(out))
+	return base.RoundTrip(cloned)
+}
+
+// NewVLLMHTTPClient returns an *http.Client that disables Gemma 4 thinking
+// traces on /chat/completions requests for fast, deterministic JSON output.
+func NewVLLMHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: &noThinkingRoundTripper{base: http.DefaultTransport},
+	}
+}
 
 // adkModelClient adapts any google.golang.org/adk/v2/model.LLM (such as
 // openaimodel.NewModel) to the package's LLMClient interface, eliminating
@@ -40,10 +106,19 @@ func newADKHTTPClient(baseURL string, cfg clientConfig) LLMClient {
 		modelName = "default"
 	}
 
+	var httpClient *http.Client
+	if cfg.httpClient != nil {
+		copied := *cfg.httpClient
+		copied.Transport = &noThinkingRoundTripper{base: cfg.httpClient.Transport}
+		httpClient = &copied
+	} else {
+		httpClient = NewVLLMHTTPClient(300 * time.Second)
+	}
+
 	m, err := openaimodel.NewModel(context.Background(), modelName, &openaimodel.ClientConfig{
 		APIKey:     apiKey,
 		BaseURL:    base,
-		HTTPClient: cfg.httpClient,
+		HTTPClient: httpClient,
 		API:        openaimodel.APIChatCompletions,
 	})
 	if err != nil {

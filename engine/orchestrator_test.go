@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -299,4 +300,344 @@ func TestOrchestrator_StrategicEscalation_ClarificationAndResume(t *testing.T) {
 		t.Errorf("expected plan to reach Completed after clarification, got %s", resumedPlan.Status)
 	}
 }
+
+func TestOrchestrator_DiamondFanInDAG(t *testing.T) {
+	_, eventCh, cancel := setupTestEngine(t)
+	defer cancel()
+
+	planSpec := llm.PlanSpec{
+		ID:        "plan-diamond-fanin",
+		Title:     "Diamond Fan-In DAG",
+		Objective: "Verify JoinNode fan-in convergence",
+		Epics: []llm.EpicSpec{{
+			ID: "E1", Title: "Core",
+			Stories: []llm.StorySpec{{
+				ID: "E1.S1", Title: "Diamond",
+				Tasks: []llm.TaskSpec{
+					{ID: "T1", Title: "Root", Description: "Root task", TaskType: "code_gen"},
+					{ID: "T2", Title: "Left", Description: "Left branch", TaskType: "code_gen", DependsOn: []string{"T1"}},
+					{ID: "T3", Title: "Right", Description: "Right branch", TaskType: "code_gen", DependsOn: []string{"T1"}},
+					{ID: "T4", Title: "Join", Description: "Converge branches", TaskType: "code_gen", DependsOn: []string{"T2", "T3"}},
+				},
+			}},
+		}},
+	}
+
+	planBytes, _ := json.Marshal(planSpec)
+	replyCh := make(chan CommandResult, 1)
+	eventCh <- SeedPlanEvent{PlanID: planSpec.ID, RawJSON: string(planBytes), ReplyCh: replyCh}
+	res := <-replyCh
+	if !res.Success {
+		t.Fatalf("failed to seed diamond plan: %v", res.Err)
+	}
+
+	finalPlan := pollPlan(t, eventCh, planSpec.ID, 4*time.Second, func(p *PlanNode) bool {
+		return p.Status == PlanStatusCompleted || p.Status == PlanStatusFailed
+	})
+	if finalPlan.Status != PlanStatusCompleted {
+		t.Fatalf("expected diamond plan to reach Completed, got %s", finalPlan.Status)
+	}
+	for _, task := range finalPlan.Epics[0].Stories[0].Tasks {
+		if task.Status != StatusCompleted {
+			t.Errorf("expected task %s Completed, got %s", task.ID, task.Status)
+		}
+	}
+}
+
+func TestOrchestrator_LookaheadPipeliningAndReviewerPriority(t *testing.T) {
+	orch, eventCh, cancel := setupTestEngine(t)
+	defer cancel()
+
+	// 1. Verify Reviewer Priority Gate: waitForIdleReviewLane blocks while enterReview is active.
+	orch.enterReview()
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- orch.waitForIdleReviewLane(context.Background())
+	}()
+	select {
+	case err := <-waitDone:
+		t.Fatalf("expected waitForIdleReviewLane to block while review is active, returned early: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	orch.leaveReview()
+	select {
+	case err := <-waitDone:
+		if err != nil {
+			t.Fatalf("waitForIdleReviewLane returned error after leaveReview: %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("waitForIdleReviewLane did not unblock after leaveReview")
+	}
+
+	// 2. Verify 2-epic plan with deferred Epic 2 completes end-to-end via Lookahead + 0ms export-diff skip.
+	planSpec := llm.PlanSpec{
+		ID:        "plan-lookahead-1",
+		Title:     "Lookahead Pipelining",
+		Objective: "Verify 1-Epic Lookahead pre-decomposition and splicing",
+		Contract:  llm.ProjectContract{ModulePath: "ratelimiter"},
+		Epics: []llm.EpicSpec{
+			{
+				ID: "E1", Title: "Core",
+				Stories: []llm.StorySpec{{
+					ID: "E1.S1", Title: "Core Types",
+					Tasks: []llm.TaskSpec{{
+						ID:             "T1",
+						Title:          "Define core types",
+						Description:    "Define RateLimiter interface in core.go",
+						TaskType:       "code_gen",
+						TargetFiles:    []string{"core.go"},
+						EstimatedLines: 40,
+					}},
+				}},
+			},
+			{
+				ID:          "E2",
+				Title:       "Middleware",
+				Description: "HTTP middleware building on E1",
+			},
+		},
+	}
+
+	planBytes, _ := json.Marshal(planSpec)
+	replyCh := make(chan CommandResult, 1)
+	eventCh <- SeedPlanEvent{PlanID: planSpec.ID, RawJSON: string(planBytes), ReplyCh: replyCh}
+	res := <-replyCh
+	if !res.Success {
+		t.Fatalf("failed to seed lookahead plan: %v", res.Err)
+	}
+
+	finalPlan := pollPlan(t, eventCh, planSpec.ID, 5*time.Second, func(p *PlanNode) bool {
+		return p.Status == PlanStatusCompleted || p.Status == PlanStatusFailed
+	})
+	if finalPlan.Status != PlanStatusCompleted {
+		t.Fatalf("expected lookahead plan to reach Completed, got %s", finalPlan.Status)
+	}
+	if len(finalPlan.Epics[1].Stories) == 0 || len(finalPlan.Epics[1].Stories[0].Tasks) == 0 {
+		t.Fatalf("expected deferred Epic E2 to be decomposed and spliced by lookahead")
+	}
+	if finalPlan.Epics[1].Stories[0].Tasks[0].Status != StatusCompleted {
+		t.Fatalf("expected E2 task Completed, got %s", finalPlan.Epics[1].Stories[0].Tasks[0].Status)
+	}
+}
+
+type countingCodeGenHandler struct {
+	called *bool
+}
+
+func (h *countingCodeGenHandler) Description() string { return "counting mock" }
+
+func (h *countingCodeGenHandler) Execute(ctx context.Context, input tasks.TaskInput) (tasks.TaskOutput, error) {
+	*h.called = true
+	return tasks.TaskOutput{Content: "should not run"}, nil
+}
+
+func TestExecuteTaskNode_JoinNodeCompletesWithoutRedispatch(t *testing.T) {
+	mock := llm.NewMockClient("mock-test", 0)
+	lrm := llm.NewLRMPersonaEngine(mock)
+	reg := tasks.NewRegistry()
+	handlerCalled := false
+	reg.Register("code_gen", &countingCodeGenHandler{called: &handlerCalled})
+
+	eventCh := make(chan any, 32)
+	orch := NewOrchestrator(lrm, mock, reg, eventCh)
+	plan := &PlanNode{
+		ID:     "plan-join-test",
+		Title:  "Join Test",
+		Status: PlanStatusRunning,
+		Epics: []*EpicNode{{
+			ID:     "E1",
+			Status: PlanStatusRunning,
+			Stories: []*StoryNode{{
+				ID:     "S1",
+				Status: PlanStatusRunning,
+				Tasks: []*TaskNode{
+					{
+						ID:        "T1.s1",
+						TaskType:  "code_gen",
+						Status:    StatusCompleted,
+						Output:    "sub1",
+						Artifacts: map[string]string{"a.go": "package a\n"},
+					},
+					{
+						ID:         "T1",
+						TaskType:   "code_gen",
+						Status:     StatusPending,
+						IsJoinNode: true,
+						SubTaskIDs: []string{"T1.s1"},
+						DependsOn:  []string{"T1.s1"},
+						Artifacts:  map[string]string{"stale.go": "package bad\n"},
+					},
+				},
+			}},
+		}},
+	}
+	orch.mu.Lock()
+	orch.plans[plan.ID] = plan
+	orch.mu.Unlock()
+
+	out, err := orch.executeTaskNode(nil, plan.ID, "T1")
+	if err != nil {
+		t.Fatalf("executeTaskNode join failed: %v", err)
+	}
+	if handlerCalled {
+		t.Fatalf("expected join node not to dispatch handler")
+	}
+	if !strings.Contains(out, "sub1") {
+		t.Fatalf("expected join output to include sub-task output, got %q", out)
+	}
+	t1 := orch.findTaskLocked(plan, "T1")
+	if t1.Status != StatusCompleted || t1.Artifacts["a.go"] != "package a\n" {
+		t.Fatalf("expected T1 Completed with merged artifact, got status=%s artifacts=%v", t1.Status, t1.Artifacts)
+	}
+	if _, hasStale := t1.Artifacts["stale.go"]; hasStale {
+		t.Fatalf("expected stale pre-split artifact to be cleared on join completion, got %v", t1.Artifacts)
+	}
+}
+
+func TestApplyClarification_IgnoresCompletedTask(t *testing.T) {
+	orch, _, cancel := setupTestEngine(t)
+	defer cancel()
+
+	plan := &PlanNode{
+		ID:     "plan-clarify-done",
+		Title:  "Clarify Completed Test",
+		Status: PlanStatusRunning,
+		Epics: []*EpicNode{{
+			ID:     "E1",
+			Status: PlanStatusRunning,
+			Stories: []*StoryNode{{
+				ID:     "S1",
+				Status: PlanStatusRunning,
+				Tasks: []*TaskNode{{
+					ID:       "T1",
+					TaskType: "code_gen",
+					Status:   StatusCompleted,
+					Output:   "done",
+				}},
+			}},
+		}},
+	}
+	orch.mu.Lock()
+	orch.plans[plan.ID] = plan
+	orch.mu.Unlock()
+
+	replyCh := make(chan CommandResult, 1)
+	orch.handleClarificationResolved(context.Background(), ClarificationResolvedEvent{
+		PlanID:  plan.ID,
+		TaskID:  "T1",
+		Answer:  "stale clarification",
+		ReplyCh: replyCh,
+	})
+	res := <-replyCh
+	if !res.Success || !strings.Contains(res.Message, "No-op") {
+		t.Fatalf("expected no-op clarification result, got success=%v msg=%q", res.Success, res.Message)
+	}
+	if orch.findTaskLocked(plan, "T1").Status != StatusCompleted {
+		t.Fatalf("expected T1 to remain Completed")
+	}
+}
+
+func TestApplyClarification_RedirectsJoinNodeToFailedSubTask(t *testing.T) {
+	orch, _, cancel := setupTestEngine(t)
+	defer cancel()
+
+	plan := &PlanNode{
+		ID:     "plan-clarify-join",
+		Title:  "Clarify Join Node Test",
+		Status: PlanStatusFailed,
+		Epics: []*EpicNode{{
+			ID:     "E1",
+			Status: PlanStatusFailed,
+			Stories: []*StoryNode{{
+				ID:     "S1",
+				Status: PlanStatusFailed,
+				Tasks: []*TaskNode{
+					{
+						ID:       "T1.s1",
+						TaskType: "code_gen",
+						Status:   StatusCompleted,
+					},
+					{
+						ID:        "T1.s2",
+						TaskType:  "code_gen",
+						Status:    StatusFailed,
+						DependsOn: []string{"T1.s1"},
+					},
+					{
+						ID:         "T1",
+						TaskType:   "code_gen",
+						Status:     StatusBlocked,
+						IsJoinNode: true,
+						SubTaskIDs: []string{"T1.s1", "T1.s2"},
+						DependsOn:  []string{"T1.s2"},
+					},
+				},
+			}},
+		}},
+	}
+	orch.mu.Lock()
+	orch.plans[plan.ID] = plan
+	orch.mu.Unlock()
+
+	replyCh := make(chan CommandResult, 1)
+	orch.handleClarificationResolved(context.Background(), ClarificationResolvedEvent{
+		PlanID:  plan.ID,
+		TaskID:  "T1",
+		Answer:  "fix sub-task",
+		ReplyCh: replyCh,
+	})
+	res := <-replyCh
+	if !res.Success {
+		t.Fatalf("expected redirected clarification to succeed, got %q", res.Message)
+	}
+	orch.mu.RLock()
+	t1s2Status := orch.findTaskLocked(plan, "T1.s2").Status
+	t1Status := orch.findTaskLocked(plan, "T1").Status
+	orch.mu.RUnlock()
+	if t1s2Status != StatusPending {
+		t.Fatalf("expected T1.s2 to be reset to Pending, got %s", t1s2Status)
+	}
+	if t1Status != StatusPending {
+		t.Fatalf("expected T1 to be unblocked to Pending, got %s", t1Status)
+	}
+}
+
+func TestResetInterruptedTasksLocked_UnsticksZombieRunningPlan(t *testing.T) {
+	orch, _, cancel := setupTestEngine(t)
+	defer cancel()
+
+	plan := &PlanNode{
+		ID:     "plan-zombie-reset",
+		Title:  "Zombie Reset Test",
+		Status: PlanStatusRunning,
+		Epics: []*EpicNode{{
+			ID:     "E1",
+			Status: PlanStatusRunning,
+			Stories: []*StoryNode{{
+				ID:     "S1",
+				Status: PlanStatusRunning,
+				Tasks: []*TaskNode{
+					{ID: "T1", TaskType: "code_gen", Status: StatusFailed},
+					{ID: "T2", TaskType: "code_gen", Status: StatusRunning},
+					{ID: "T3", TaskType: "code_gen", Status: StatusReviewing},
+				},
+			}},
+		}},
+	}
+
+	orch.mu.Lock()
+	orch.resetInterruptedTasksLocked(plan)
+	orch.mu.Unlock()
+
+	if orch.findTaskLocked(plan, "T2").Status != StatusPending {
+		t.Fatalf("expected interrupted T2 to reset to Pending, got %s", orch.findTaskLocked(plan, "T2").Status)
+	}
+	if orch.findTaskLocked(plan, "T3").Status != StatusPending {
+		t.Fatalf("expected interrupted T3 to reset to Pending, got %s", orch.findTaskLocked(plan, "T3").Status)
+	}
+	if plan.Status != PlanStatusFailed {
+		t.Fatalf("expected plan to roll up to Failed once interrupted tasks reset, got %s", plan.Status)
+	}
+}
+
 

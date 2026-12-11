@@ -176,13 +176,22 @@ func (s *MCPServer) toolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "strix_orchestrator_draft_plan",
-			"description": "Submit and validate a proposed DAG plan without executing it. Verifies acyclicity and registers it as a draft awaiting human approval. Present the draft to the user and wait for explicit approval before calling strix_orchestrator_approve_plan.",
+			"description": "Submit and validate a proposed DAG plan without executing it. Enforces acyclicity and the 5-Minute MR Rule (every task must affect max 1-2 files, <=150 lines, and 1 clear behavioral change; oversized/monolithic tasks will be rejected). IMPORTANT FOR MULTI-EPIC PLANS: populate `stories`/`tasks` ONLY for Epic 1, and emit Epics 2..N as lightweight `{\"id\", \"title\", \"description\"}` stubs (omitting `stories` on Epics 2..N) — the engine's 1-Epic Lookahead will decompose Epics 2..N automatically while Epic 1 executes, preventing giant JSON payloads and bracket drift. Present the draft to the user and wait for explicit approval before calling strix_orchestrator_approve_plan.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"plan_id":   map[string]any{"type": "string", "description": "Optional existing plan ID to revise or update in-place"},
 					"title":     map[string]any{"type": "string", "description": "Descriptive title of the plan"},
-					"objective": map[string]any{"type": "string", "description": "Directive describing what to build or investigate"},
+					"objective": map[string]any{"type": "string", "description": "Directive describing what to build or investigate (for multi-package Go projects, include the concrete Go module path, e.g. 'module ratelimiter')"},
+					"project_contract": map[string]any{
+						"type":        "object",
+						"description": "Shared architectural contract across all Epics and Tasks",
+						"properties": map[string]any{
+							"module_path":    map[string]any{"type": "string", "description": "Go module path for go.mod and imports, e.g. 'ratelimiter'"},
+							"package_layout": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Planned packages/directories"},
+							"standards":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Shared coding/testing standards"},
+						},
+					},
 					"epics": map[string]any{
 						"type":        "array",
 						"description": "List of Epics, Stories, and Tasks forming an acyclic DAG",
@@ -203,11 +212,15 @@ func (s *MCPServer) toolDefinitions() []map[string]any {
 												"items": map[string]any{
 													"type": "object",
 													"properties": map[string]any{
-														"id":          map[string]any{"type": "string", "description": "Unique task ID (REQUIRED), e.g. TASK_001"},
-														"title":       map[string]any{"type": "string", "description": "Task title"},
-														"description": map[string]any{"type": "string", "description": "Task description"},
-														"task_type":   map[string]any{"type": "string", "description": "Task type: code_gen, text_extract, rag_search, rag_index"},
-														"depends_on":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Prerequisite task IDs"},
+														"id":                  map[string]any{"type": "string", "description": "Unique task ID (REQUIRED), e.g. TASK_001"},
+														"title":               map[string]any{"type": "string", "description": "Task title"},
+														"description":         map[string]any{"type": "string", "description": "Self-contained task description (1 clear behavioral change)"},
+														"task_type":           map[string]any{"type": "string", "description": "Task type: code_gen, text_extract, rag_search, rag_index"},
+														"depends_on":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Prerequisite task IDs"},
+														"acceptance_criteria": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "2-5 objective, verifiable acceptance criteria"},
+														"target_files":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Target file paths (max 2 per 5-Minute MR Rule)"},
+														"estimated_lines":     map[string]any{"type": "integer", "description": "Estimated lines of logic (max 150 per 5-Minute MR Rule)"},
+														"verification_cmd":    map[string]any{"type": "string", "description": "Deterministic test/verification command, e.g. 'go test ./...'"},
 													},
 													"required": []string{"id", "title"},
 												},
@@ -217,7 +230,7 @@ func (s *MCPServer) toolDefinitions() []map[string]any {
 									},
 								},
 							},
-							"required": []string{"id", "title", "stories"},
+							"required": []string{"id", "title"},
 						},
 					},
 				},
@@ -226,22 +239,25 @@ func (s *MCPServer) toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "strix_orchestrator_approve_plan",
-			"description": "Approve a previously drafted plan to start autonomous background DAG execution across the Strix Orchestrator worker fleet (local GPU, local Ryzen AI NPU, and remote GPUs). IMPORTANT: Once approved, do NOT write files or implement tasks yourself while the plan is running — poll progress via strix_orchestrator_get_execution_status until status is 'Completed', then write the tasks' generated 'artifacts' to the workspace.",
+			"description": "Approve a previously drafted plan to start autonomous DAG execution across the Strix Orchestrator worker fleet (local GPU, local Ryzen AI NPU, and remote GPUs). By default this blocks until the plan reaches a terminal state ('Completed', 'Failed', or 'AwaitingClarification'). IMPORTANT: do NOT write files or implement tasks yourself — if still running after timeout, poll via strix_orchestrator_get_execution_status until status is 'Completed', then write the tasks' generated 'artifacts' to the workspace.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"plan_id": map[string]any{"type": "string", "description": "Deterministic ID of the draft plan"},
+					"plan_id":             map[string]any{"type": "string", "description": "Deterministic ID of the draft plan"},
+					"wait_for_completion": map[string]any{"type": "boolean", "description": "Block until terminal state (default: true)"},
+					"timeout_seconds":     map[string]any{"type": "integer", "description": "Max seconds to wait before returning current snapshot (default: 240)"},
 				},
 				"required": []string{"plan_id"},
 			},
 		},
 		{
 			"name":        "strix_orchestrator_get_execution_status",
-			"description": "Inspect live execution progress, worker task outputs/artifacts, reviewer scores, and retries for a plan.",
+			"description": "Inspect live execution progress, worker task outputs/artifacts, reviewer scores, and retries for a plan. Long-polls up to wait_seconds (default 180s) if the plan is still running.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"plan_id": map[string]any{"type": "string", "description": "Deterministic ID of the plan to inspect"},
+					"plan_id":      map[string]any{"type": "string", "description": "Deterministic ID of the plan to inspect"},
+					"wait_seconds": map[string]any{"type": "integer", "description": "Max seconds to long-poll if the plan is still running (default: 180, min: 30; values <=0 default to 180)"},
 				},
 				"required": []string{"plan_id"},
 			},

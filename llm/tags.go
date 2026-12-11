@@ -6,6 +6,7 @@ const (
 	TagConversational    = "lrm:conversational"
 	TagClarification     = "lrm:conversational:clarification"
 	TagPlanner           = "lrm:planner"
+	TagTechLead          = "lrm:tech_lead"
 	TagProjectManager    = "lrm:project_manager"
 	TagReviewer          = "lrm:reviewer"
 	TagWorkerCodeGen     = "worker:code_gen"

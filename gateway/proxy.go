@@ -190,6 +190,10 @@ func (p *ProxyGateway) processRequestPayload(raw map[string]any) bool {
 				delete(msgMap, "reasoning_content")
 				modified = true
 			}
+			if _, hasR := msgMap["reasoning"]; hasR {
+				delete(msgMap, "reasoning")
+				modified = true
+			}
 			if p.rewriteMessageText(msgMap, func(text string) string {
 				if p.thoughtRegex.MatchString(text) {
 					cleaned := strings.TrimSpace(p.thoughtRegex.ReplaceAllString(text, ""))

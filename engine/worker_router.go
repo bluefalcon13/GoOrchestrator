@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,7 @@ type WorkerNode struct {
 	TotalJobs   int64     `json:"total_jobs"`
 	TotalTokens int64     `json:"total_tokens"`
 	Status      string    `json:"status"` // "online", "busy", "offline"
+	Weight      float64   `json:"weight,omitempty"`
 	Tags        []string  `json:"tags"`
 	LastSeen    time.Time `json:"last_seen"`
 	client      llm.LLMClient
@@ -85,6 +87,28 @@ func (r *WorkerRouter) RegisterWorker(node WorkerNode) error {
 	}
 	node.LastSeen = time.Now()
 
+	if existing, exists := r.workers[node.ID]; exists {
+		node.ActiveJobs = existing.ActiveJobs
+		node.TotalJobs = existing.TotalJobs
+		node.TotalTokens = existing.TotalTokens
+		if node.Weight <= 0 && existing.Weight > 0 {
+			node.Weight = existing.Weight
+		}
+		if existing.ActiveJobs >= node.Concurrency {
+			node.Status = "busy"
+		}
+		if existing.URL == node.URL && existing.client != nil {
+			node.client = existing.client
+		}
+	}
+	if node.Weight <= 0 {
+		if strings.EqualFold(node.Type, "remote") || hasAllTags(node.Tags, []string{"remote"}) {
+			node.Weight = 2.0
+		} else {
+			node.Weight = 1.0
+		}
+	}
+
 	// Initialize LLM client for this worker
 	if node.client == nil {
 		node.client = llm.NewClient(node.URL, llm.WithMode(r.defaultMode))
@@ -93,7 +117,7 @@ func (r *WorkerRouter) RegisterWorker(node WorkerNode) error {
 	r.workers[node.ID] = &node
 	r.log.Info("registered worker node in routing table",
 		"id", node.ID, "name", node.Name, "url", node.URL,
-		"type", node.Type, "max_context", node.MaxContext, "concurrency", node.Concurrency)
+		"type", node.Type, "max_context", node.MaxContext, "concurrency", node.Concurrency, "weight", node.Weight)
 	return nil
 }
 
@@ -150,6 +174,9 @@ func (r *WorkerRouter) SelectWorker(estimatedTokens int, requiredTags ...string)
 	var candidates []*WorkerNode
 
 	for _, w := range r.workers {
+		if w.Status == "offline" {
+			continue
+		}
 		// Filter out stale workers (no heartbeat for > 5 minutes)
 		if now.Sub(w.LastSeen) > 5*time.Minute && w.Type == "remote" {
 			w.Status = "offline"
@@ -176,8 +203,9 @@ func (r *WorkerRouter) SelectWorker(estimatedTokens int, requiredTags ...string)
 	// Priority heuristics:
 	// 1. Prefer workers with available concurrency headroom over saturated ("busy") workers
 	// 2. Prefer high-throughput GPU/remote workers over NPU (keep NPU for spillover or explicit "npu" tag requests)
-	// 3. Otherwise prefer worker with lowest active jobs / least utilized
-	// 4. Deterministic tie-breaker by worker ID
+	// 3. Prefer higher Weight (e.g., remote surge 9070XT weight=2.0 > local weight=1.0)
+	// 4. Otherwise prefer worker with lowest active jobs / least utilized
+	// 5. Deterministic tie-breaker by worker ID
 	sort.Slice(candidates, func(i, j int) bool {
 		cA, cB := candidates[i], candidates[j]
 		availA := cA.ActiveJobs < cA.Concurrency
@@ -188,6 +216,10 @@ func (r *WorkerRouter) SelectWorker(estimatedTokens int, requiredTags ...string)
 		rankA, rankB := workerTypeRank(cA.Type), workerTypeRank(cB.Type)
 		if rankA != rankB {
 			return rankA < rankB
+		}
+		wA, wB := max(cA.Weight, 1.0), max(cB.Weight, 1.0)
+		if wA != wB {
+			return wA > wB
 		}
 		// Least loaded
 		loadA := float64(cA.ActiveJobs) / float64(cA.Concurrency)
@@ -224,7 +256,7 @@ func (r *WorkerRouter) releaseWorker(id string) {
 
 	if node, exists := r.workers[id]; exists {
 		node.ActiveJobs = max(0, node.ActiveJobs-1)
-		if node.ActiveJobs < node.Concurrency {
+		if node.Status != "offline" && node.ActiveJobs < node.Concurrency {
 			node.Status = "online"
 		}
 	}
@@ -260,7 +292,19 @@ func (r *WorkerRouter) Complete(ctx context.Context, req llm.CompletionRequest) 
 	}
 	totalTokens := estimateTokens(sb.String())
 
-	worker, err := r.SelectWorker(totalTokens)
+	attempt, _ := strconv.Atoi(req.Metadata[llm.MetaAttempt])
+	var worker *WorkerNode
+	var err error
+	if attempt >= 3 {
+		worker, err = r.SelectWorker(totalTokens, "local")
+		if err == nil {
+			r.log.Info("escalating retry attempt to local high-context worker",
+				"attempt", attempt, "worker_id", worker.ID)
+		}
+	}
+	if worker == nil {
+		worker, err = r.SelectWorker(totalTokens)
+	}
 	if err != nil {
 		return llm.CompletionResponse{}, err
 	}
@@ -275,16 +319,51 @@ func (r *WorkerRouter) Complete(ctx context.Context, req llm.CompletionRequest) 
 			r.log.Warn("worker node rejected prompt: context length exceeded", "worker_id", worker.ID)
 			return llm.CompletionResponse{}, ErrContextLengthExceeded
 		}
+		if ctx.Err() == nil && isRemoteWorker(worker) {
+			r.markWorkerOffline(worker.ID)
+			r.log.Warn("remote worker unreachable, failing over to local worker",
+				"failed_worker_id", worker.ID, "err", err)
+			if localWorker, localErr := r.SelectWorker(totalTokens, "local"); localErr == nil {
+				defer r.releaseWorker(localWorker.ID)
+				r.log.Info("routing completion request to failover local worker",
+					"worker_id", localWorker.ID, "type", localWorker.Type, "est_tokens", totalTokens)
+				localResp, localCallErr := localWorker.client.Complete(ctx, req)
+				if localCallErr != nil {
+					if strings.Contains(localCallErr.Error(), "413") || strings.Contains(localCallErr.Error(), "context_length_exceeded") {
+						return llm.CompletionResponse{}, ErrContextLengthExceeded
+					}
+					return llm.CompletionResponse{}, localCallErr
+				}
+				r.recordTokens(localWorker.ID, totalTokens, localResp)
+				return localResp, nil
+			}
+		}
 		return llm.CompletionResponse{}, err
 	}
+	r.recordTokens(worker.ID, totalTokens, resp)
+	return resp, nil
+}
+
+func isRemoteWorker(w *WorkerNode) bool {
+	return strings.EqualFold(w.Type, "remote") || hasAllTags(w.Tags, []string{"remote"})
+}
+
+func (r *WorkerRouter) markWorkerOffline(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if node, exists := r.workers[id]; exists {
+		node.Status = "offline"
+	}
+}
+
+func (r *WorkerRouter) recordTokens(workerID string, estPromptTokens int, resp llm.CompletionResponse) {
 	tokensUsed := int64(resp.Usage.TotalTokens)
 	if tokensUsed <= 0 {
-		tokensUsed = int64(totalTokens + estimateTokens(resp.Content))
+		tokensUsed = int64(estPromptTokens + estimateTokens(resp.Content))
 	}
 	r.mu.Lock()
-	if node, exists := r.workers[worker.ID]; exists {
+	if node, exists := r.workers[workerID]; exists {
 		node.TotalTokens += tokensUsed
 	}
 	r.mu.Unlock()
-	return resp, nil
 }

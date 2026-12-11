@@ -10,6 +10,7 @@ import (
 	"iter"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -39,6 +40,9 @@ type Orchestrator struct {
 	maxRetries   int
 	log          *slog.Logger
 	wg           sync.WaitGroup
+	reviewMu     sync.Mutex
+	reviewCond   *sync.Cond
+	activeReviews int
 }
 
 // NewOrchestrator creates an Orchestrator instance.
@@ -53,7 +57,7 @@ func NewOrchestrator(
 		_ = json.Unmarshal(data, &drafts)
 	}
 
-	return &Orchestrator{
+	o := &Orchestrator{
 		lrm:          lrm,
 		workerClient: workerClient,
 		registry:     registry,
@@ -64,6 +68,8 @@ func NewOrchestrator(
 		maxRetries:   3,
 		log:          slog.Default(),
 	}
+	o.reviewCond = sync.NewCond(&o.reviewMu)
+	return o
 }
 
 // RunEventLoop processes external control/query commands while ADK workflow
@@ -431,6 +437,30 @@ func (o *Orchestrator) handleClarificationResolved(workerCtx context.Context, ev
 		return
 	}
 
+	if task.IsJoinNode {
+		for _, subID := range task.SubTaskIDs {
+			if sub := o.findTaskLocked(plan, subID); sub != nil {
+				if sub.Status == StatusFailed || sub.Status == StatusAwaitingClarification {
+					o.log.Info("redirecting clarification from join node to failed/paused sub-task",
+						"plan_id", ev.PlanID, "join_task_id", task.ID, "sub_task_id", sub.ID, "sub_status", sub.Status)
+					task = sub
+					break
+				}
+			}
+		}
+	}
+	if task.Status == StatusCompleted || task.Status == StatusRunning {
+		o.mu.Unlock()
+		o.log.Info("ignoring clarification for non-paused task", "plan_id", ev.PlanID, "task_id", ev.TaskID, "status", task.Status)
+		if ev.ReplyCh != nil {
+			ev.ReplyCh <- CommandResult{
+				Success: true,
+				Message: fmt.Sprintf("No-op: task %s is already %s; call strix_orchestrator_get_execution_status(plan_id=%q, wait_seconds=180) to monitor progress.", task.ID, task.Status, ev.PlanID),
+			}
+		}
+		return
+	}
+
 	o.log.Info("applying clarification to paused task", "plan_id", ev.PlanID, "task_id", ev.TaskID)
 
 	task.Description = ev.Interpretation.AmendedDescription
@@ -471,6 +501,49 @@ func (o *Orchestrator) handleClarificationResolved(workerCtx context.Context, ev
 
 var errTaskHalted = errors.New("task halted pending clarification or terminal failure")
 
+func (o *Orchestrator) enterReview() {
+	o.reviewMu.Lock()
+	o.activeReviews++
+	o.reviewMu.Unlock()
+}
+
+func (o *Orchestrator) leaveReview() {
+	o.reviewMu.Lock()
+	if o.activeReviews > 0 {
+		o.activeReviews--
+	}
+	if o.activeReviews == 0 && o.reviewCond != nil {
+		o.reviewCond.Broadcast()
+	}
+	o.reviewMu.Unlock()
+}
+
+// waitForIdleReviewLane blocks speculative Lookahead work while active Reviewer
+// calls are running on gpu-local so speculative prefill never delays active verdicts.
+func (o *Orchestrator) waitForIdleReviewLane(ctx context.Context) error {
+	if o.reviewCond == nil {
+		return ctx.Err()
+	}
+	stop := context.AfterFunc(ctx, func() {
+		o.reviewMu.Lock()
+		o.reviewCond.Broadcast()
+		o.reviewMu.Unlock()
+	})
+	defer stop()
+
+	o.reviewMu.Lock()
+	defer o.reviewMu.Unlock()
+	for o.activeReviews > 0 && ctx.Err() == nil {
+		o.reviewCond.Wait()
+	}
+	return ctx.Err()
+}
+
+type lookaheadResult struct {
+	spec llm.EpicSpec
+	err  error
+}
+
 func (o *Orchestrator) launchPlanWorkflow(workerCtx context.Context, planID string) {
 	o.mu.Lock()
 	plan, ok := o.plans[planID]
@@ -484,57 +557,212 @@ func (o *Orchestrator) launchPlanWorkflow(workerCtx context.Context, planID stri
 	planCtx, cancel := context.WithCancel(workerCtx)
 	o.planCancels[planID] = cancel
 
+	nextIdx := o.findFirstDeferredEpicLocked(plan)
 	wfAgent, err := o.buildPlanWorkflowAgentLocked(plan)
-	o.mu.Unlock()
-
 	if err != nil {
+		plan.Status = PlanStatusFailed
+		plan.UpdatedAt = time.Now()
+		delete(o.planCancels, planID)
+		o.mu.Unlock()
+		cancel()
 		o.log.Error("failed to compile ADK workflow for plan", "plan_id", planID, "err", err)
 		return
 	}
-	if wfAgent == nil {
+	o.mu.Unlock()
+	if wfAgent == nil && nextIdx < 0 {
+		cancel()
+		o.mu.Lock()
+		delete(o.planCancels, planID)
+		o.mu.Unlock()
 		return // All tasks already completed
 	}
 
 	o.wg.Add(1)
-	go func() {
+	go func(initialAgent agent.Agent) {
 		defer o.wg.Done()
 		defer func() {
 			o.mu.Lock()
 			delete(o.planCancels, planID)
 			if p, exists := o.plans[planID]; exists {
+				o.ensureGoModArtifactLocked(p)
 				o.rollupPlanLocked(p)
 			}
 			o.mu.Unlock()
 			cancel()
 		}()
 
-		sessSvc := session.InMemoryService()
-		r, err := runner.New(runner.Config{
-			AppName:        "strix_workflow",
-			Agent:          wfAgent,
-			SessionService: sessSvc,
-		})
-		if err != nil {
-			o.log.Error("failed to create ADK workflow runner", "plan_id", planID, "err", err)
-			return
-		}
-
-		sessResp, err := sessSvc.Create(planCtx, &session.CreateRequest{
-			AppName: "strix_workflow",
-			UserID:  "orchestrator",
-		})
-		if err != nil {
-			o.log.Error("failed to create ADK workflow session", "plan_id", planID, "err", err)
-			return
-		}
-
-		trigger := genai.NewContentFromText("execute plan "+planID, genai.RoleUser)
-		for _, runErr := range r.Run(planCtx, "orchestrator", sessResp.Session.ID(), trigger, agent.RunConfig{}) {
-			if runErr != nil && !errors.Is(runErr, errTaskHalted) && !errors.Is(runErr, context.Canceled) {
-				o.log.Warn("ADK workflow execution yielded error", "plan_id", planID, "err", runErr)
+		curAgent := initialAgent
+		for {
+			if planCtx.Err() != nil {
+				return
 			}
+
+			o.mu.Lock()
+			p, exists := o.plans[planID]
+			if !exists || p.Status == PlanStatusPaused {
+				o.mu.Unlock()
+				return
+			}
+			deferredIdx := o.findFirstDeferredEpicLocked(p)
+			var lookaheadCh chan lookaheadResult
+			if deferredIdx >= 0 && o.lrm != nil {
+				decompIn := llm.EpicDecompositionInput{
+					PlanTitle:       p.Title,
+					PlanObjective:   p.Objective,
+					Contract:        p.Contract,
+					Epic:            llm.EpicSpec{ID: p.Epics[deferredIdx].ID, Title: p.Epics[deferredIdx].Title, Description: p.Epics[deferredIdx].Description},
+					Capabilities:    o.buildCapabilityList(),
+					ExistingTaskIDs: o.buildExistingTaskIDsLocked(p),
+				}
+				lookaheadCh = make(chan lookaheadResult, 1)
+				go func(in llm.EpicDecompositionInput, ch chan<- lookaheadResult) {
+					if waitErr := o.waitForIdleReviewLane(planCtx); waitErr != nil {
+						ch <- lookaheadResult{err: waitErr}
+						return
+					}
+					o.log.Info("1-epic lookahead: speculatively decomposing next epic", "plan_id", planID, "epic_id", in.Epic.ID)
+					spec, decErr := o.lrm.DecomposeEpic(planCtx, in)
+					ch <- lookaheadResult{spec: spec, err: decErr}
+				}(decompIn, lookaheadCh)
+			}
+			if curAgent == nil {
+				var buildErr error
+				curAgent, buildErr = o.buildPlanWorkflowAgentLocked(p)
+				if buildErr != nil {
+					p.Status = PlanStatusFailed
+					p.UpdatedAt = time.Now()
+					o.mu.Unlock()
+					o.log.Error("failed to compile ADK workflow for plan", "plan_id", planID, "err", buildErr)
+					return
+				}
+			}
+			o.mu.Unlock()
+
+			if curAgent != nil {
+				sessSvc := session.InMemoryService()
+				r, err := runner.New(runner.Config{
+					AppName:        "strix_workflow",
+					Agent:          curAgent,
+					SessionService: sessSvc,
+				})
+				if err != nil {
+					o.log.Error("failed to create ADK workflow runner", "plan_id", planID, "err", err)
+					return
+				}
+
+				sessResp, err := sessSvc.Create(planCtx, &session.CreateRequest{
+					AppName: "strix_workflow",
+					UserID:  "orchestrator",
+				})
+				if err != nil {
+					o.log.Error("failed to create ADK workflow session", "plan_id", planID, "err", err)
+					return
+				}
+
+				trigger := genai.NewContentFromText("execute plan "+planID, genai.RoleUser)
+				for _, runErr := range r.Run(planCtx, "orchestrator", sessResp.Session.ID(), trigger, agent.RunConfig{}) {
+					if runErr != nil && !errors.Is(runErr, errTaskHalted) && !errors.Is(runErr, context.Canceled) {
+						o.log.Warn("ADK workflow execution yielded error", "plan_id", planID, "err", runErr)
+					}
+				}
+				o.mu.Lock()
+				if pp, ok := o.plans[planID]; ok {
+					o.resetInterruptedTasksLocked(pp)
+				}
+				o.mu.Unlock()
+			}
+			curAgent = nil
+
+			if planCtx.Err() != nil || deferredIdx < 0 || lookaheadCh == nil {
+				return
+			}
+
+			o.mu.RLock()
+			halted := p.Status == PlanStatusPaused || o.hasHaltedTaskLocked(p)
+			o.mu.RUnlock()
+			if halted {
+				return
+			}
+
+			var res lookaheadResult
+			select {
+			case res = <-lookaheadCh:
+			case <-planCtx.Done():
+				return
+			}
+			if res.err != nil {
+				o.log.Error("1-epic lookahead decomposition failed", "plan_id", planID, "err", res.err)
+				o.mu.Lock()
+				if pp, ok := o.plans[planID]; ok {
+					pp.Status = PlanStatusFailed
+					pp.UpdatedAt = time.Now()
+				}
+				o.mu.Unlock()
+				return
+			}
+
+			// Guardrail 1: 0ms go/ast export-diff skip before any LLM delta reconcile.
+			o.mu.RLock()
+			var prevArtifacts map[string]string
+			var prevFiles []string
+			var contract llm.ProjectContract
+			var existingIDs []string
+			var planTitle, planObjective string
+			if pp, ok := o.plans[planID]; ok {
+				contract = pp.Contract
+				planTitle = pp.Title
+				planObjective = pp.Objective
+				existingIDs = o.buildExistingTaskIDsLocked(pp)
+				if deferredIdx-1 >= 0 && deferredIdx-1 < len(pp.Epics) {
+					prevArtifacts, prevFiles = o.collectEpicArtifactsLocked(pp.Epics[deferredIdx-1])
+				}
+			}
+			o.mu.RUnlock()
+
+			exports := tasks.ExtractGoExports(prevArtifacts)
+			drifted, driftReason := tasks.HasContractDrift(exports, prevFiles, res.spec, contract)
+			if drifted && o.lrm != nil {
+				o.log.Warn("1-epic lookahead detected contract drift, running fast delta reconcile",
+					"plan_id", planID, "epic_id", res.spec.ID, "reason", driftReason)
+				if waitErr := o.waitForIdleReviewLane(planCtx); waitErr != nil {
+					return
+				}
+				reconciled, recErr := o.lrm.ReconcileEpic(planCtx, llm.EpicReconcileInput{
+					PlanTitle:       planTitle,
+					PlanObjective:   planObjective,
+					Contract:        contract,
+					PrevEpicExports: exports,
+					PrevEpicFiles:   prevFiles,
+					DriftReason:     driftReason,
+					DraftEpic:       res.spec,
+					Capabilities:    o.buildCapabilityList(),
+					ExistingTaskIDs: existingIDs,
+				})
+				if recErr != nil {
+					o.log.Warn("delta reconcile failed, proceeding with speculative epic draft", "err", recErr)
+				} else {
+					res.spec = reconciled
+				}
+			} else {
+				o.log.Info("1-epic lookahead 0ms export-diff skip (zero drift)", "plan_id", planID, "epic_id", res.spec.ID)
+			}
+
+			o.mu.Lock()
+			pp, ok := o.plans[planID]
+			if !ok {
+				o.mu.Unlock()
+				return
+			}
+			if spliceErr := o.spliceEpicLocked(pp, deferredIdx, res.spec); spliceErr != nil {
+				o.log.Error("failed to splice lookahead epic into plan", "plan_id", planID, "epic_id", res.spec.ID, "err", spliceErr)
+				pp.Status = PlanStatusFailed
+				pp.UpdatedAt = time.Now()
+				o.mu.Unlock()
+				return
+			}
+			o.mu.Unlock()
 		}
-	}()
+	}(wfAgent)
 }
 
 // buildPlanWorkflowAgentLocked compiles all non-completed tasks of a PlanNode
@@ -563,20 +791,48 @@ func (o *Orchestrator) buildPlanWorkflowAgentLocked(plan *PlanNode) (agent.Agent
 	}
 
 	eb := workflow.NewEdgeBuilder()
+	hasOutgoing := make(map[string]bool)
 	for _, t := range allTasks {
 		node, included := nodeMap[t.ID]
 		if !included {
 			continue
 		}
-		wiredUpstream := false
+		seenDeps := make(map[string]bool)
+		var depNodes []workflow.Node
 		for _, depID := range t.DependsOn {
+			if seenDeps[depID] {
+				continue
+			}
 			if depNode, depInGraph := nodeMap[depID]; depInGraph {
-				eb.Add(depNode, node)
-				wiredUpstream = true
+				seenDeps[depID] = true
+				hasOutgoing[depID] = true
+				depNodes = append(depNodes, depNode)
 			}
 		}
-		if !wiredUpstream {
+		switch len(depNodes) {
+		case 0:
 			eb.Add(workflow.Start, node)
+		case 1:
+			eb.Add(depNodes[0], node)
+		default:
+			joinNode := workflow.NewJoinNode(sanitizeWorkflowName(t.ID) + "_join")
+			for _, depNode := range depNodes {
+				eb.Add(depNode, joinNode)
+			}
+			eb.Add(joinNode, node)
+		}
+	}
+
+	var terminalNodes []workflow.Node
+	for id, node := range nodeMap {
+		if !hasOutgoing[id] {
+			terminalNodes = append(terminalNodes, node)
+		}
+	}
+	if len(terminalNodes) >= 2 {
+		finalJoin := workflow.NewJoinNode("plan_complete_join")
+		for _, tn := range terminalNodes {
+			eb.Add(tn, finalJoin)
 		}
 	}
 
@@ -633,6 +889,37 @@ func (o *Orchestrator) executeTaskNode(ctx agent.Context, planID, taskID string)
 		o.mu.Unlock()
 		return "", errTaskHalted
 	}
+	if task.IsJoinNode {
+		task.Artifacts = make(map[string]string)
+		var outputs []string
+		for _, subID := range task.SubTaskIDs {
+			if sub := o.findTaskLocked(plan, subID); sub != nil {
+				if sub.Status != StatusCompleted {
+					task.Status = StatusBlocked
+					task.UpdatedAt = time.Now()
+					o.rollupPlanLocked(plan)
+					o.mu.Unlock()
+					return "", errTaskHalted
+				}
+				for p, body := range sub.Artifacts {
+					task.Artifacts[p] = body
+				}
+				if strings.TrimSpace(sub.Output) != "" {
+					outputs = append(outputs, fmt.Sprintf("[%s]\n%s", sub.ID, sub.Output))
+				}
+			}
+		}
+		if len(outputs) > 0 {
+			task.Output = strings.Join(outputs, "\n\n")
+		}
+		task.Status = StatusCompleted
+		task.UpdatedAt = time.Now()
+		o.rollupPlanLocked(plan)
+		out := task.Output
+		o.mu.Unlock()
+		o.log.Info("join node completed from sub-tasks", "plan_id", planID, "task_id", taskID, "sub_tasks_count", len(task.SubTaskIDs))
+		return out, nil
+	}
 
 	handler, hasHandler := o.registry.Get(task.TaskType)
 	if !hasHandler {
@@ -648,6 +935,22 @@ func (o *Orchestrator) executeTaskNode(ctx agent.Context, planID, taskID string)
 		maxAttempts = o.maxRetries
 	}
 	o.mu.Unlock()
+
+	// 0. Pre-dispatch 5-Minute MR Rule Atomicity Gate
+	if task.Attempts == 0 && !task.IsJoinNode && len(task.SubTaskIDs) == 0 && !strings.Contains(task.ID, ".s") && o.lrm != nil {
+		singleSpec := llm.PlanSpec{
+			Epics: []llm.EpicSpec{{
+				Stories: []llm.StorySpec{{
+					Tasks: []llm.TaskSpec{o.taskToSpec(task)},
+				}},
+			}},
+		}
+		if violations := CheckPlanAtomicity(singleSpec); len(violations) > 0 {
+			reason := fmt.Sprintf("Pre-dispatch 5-Minute MR Rule atomicity gate violation: %s", FormatAtomicityError(violations).Error())
+			o.log.Warn("task bounced at pre-dispatch atomicity gate", "plan_id", planID, "task_id", taskID, "reason", reason)
+			return o.triageAndRemediate(ctx, plan, task, reason)
+		}
+	}
 
 	var escalateReason string
 
@@ -668,28 +971,68 @@ func (o *Orchestrator) executeTaskNode(ctx agent.Context, planID, taskID string)
 		task.UpdatedAt = time.Now()
 		o.rollupPlanLocked(plan)
 
+		if strings.TrimSpace(plan.Contract.ModulePath) == "" {
+			plan.Contract.ModulePath = llm.DefaultModulePath(plan.Title)
+		}
+		contract := plan.Contract
+
 		upstreamOutputs := make(map[string]string)
+		upstreamGoArtifacts := make(map[string]string)
 		for _, depID := range task.DependsOn {
 			if dep := o.findTaskLocked(plan, depID); dep != nil {
 				upstreamOutputs[depID] = dep.Output
+				for p, body := range dep.Artifacts {
+					upstreamGoArtifacts[p] = body
+				}
+			}
+		}
+		// Same-package symbol sharing: include completed tasks targeting the same directory.
+		if task.TaskType == "code_gen" {
+			targetDirs := taskDirSet(task.TargetFiles)
+			if len(targetDirs) > 0 {
+				for _, peer := range o.flattenTasksLocked(plan) {
+					if peer.ID == task.ID || peer.Status != StatusCompleted {
+						continue
+					}
+					if _, already := upstreamOutputs[peer.ID]; already {
+						continue
+					}
+					if sharesAnyDir(targetDirs, peer.TargetFiles, peer.Artifacts) {
+						upstreamOutputs[peer.ID] = peer.Output
+						for p, body := range peer.Artifacts {
+							upstreamGoArtifacts[p] = body
+						}
+					}
+				}
 			}
 		}
 		input := tasks.TaskInput{
-			TaskID:          task.ID,
-			Title:           task.Title,
-			Description:     task.Description,
-			TaskType:        task.TaskType,
-			Params:          task.Params,
-			UpstreamOutputs: upstreamOutputs,
-			Feedback:        append([]string(nil), task.FeedbackHistory...),
-			Clarifications:  append([]string(nil), task.Clarifications...),
-			Attempt:         attempt,
+			TaskID:             task.ID,
+			Title:              task.Title,
+			Description:        task.Description,
+			TaskType:           task.TaskType,
+			Params:             task.Params,
+			ProjectContract:    contract,
+			TargetFiles:        append([]string(nil), task.TargetFiles...),
+			AcceptanceCriteria: append([]string(nil), task.AcceptanceCriteria...),
+			UpstreamOutputs:    upstreamOutputs,
+			UpstreamExports:    tasks.ExtractGoExports(upstreamGoArtifacts),
+			Feedback:           append([]string(nil), task.FeedbackHistory...),
+			Clarifications:     append([]string(nil), task.Clarifications...),
+			Attempt:            attempt,
 		}
 		o.mu.Unlock()
 
 		o.log.Info("dispatching task to worker", "plan_id", planID, "task_id", taskID, "attempt", attempt)
 		output, execErr := handler.Execute(ctx, input)
 		if ctx.Err() != nil {
+			o.mu.Lock()
+			if task.Status == StatusRunning || task.Status == StatusReviewing {
+				task.Status = StatusPending
+				task.UpdatedAt = time.Now()
+				o.rollupPlanLocked(plan)
+			}
+			o.mu.Unlock()
 			return "", ctx.Err()
 		}
 
@@ -700,6 +1043,14 @@ func (o *Orchestrator) executeTaskNode(ctx agent.Context, planID, taskID string)
 			task.UpdatedAt = time.Now()
 			o.mu.Unlock()
 
+			var blockedErr *tasks.WorkerBlockedError
+			if errors.As(execErr, &blockedErr) {
+				o.log.Warn("worker rejected task preconditions (Emit-or-Reject), escalating immediately to Project Manager",
+					"plan_id", planID, "task_id", taskID, "missing", blockedErr.MissingPreconditions)
+				escalateReason = execErr.Error()
+				break
+			}
+
 			if attempt < maxAttempts {
 				continue
 			}
@@ -707,15 +1058,18 @@ func (o *Orchestrator) executeTaskNode(ctx agent.Context, planID, taskID string)
 			break
 		}
 
-		// 2. Store output and invoke Reviewer Hat
+		// 2. Store output and run 0ms Go AST / placeholder-import gate before Reviewer
 		o.mu.Lock()
+		if llm.NormalizeTaskType(task.TaskType) == "code_gen" {
+			tasks.RepairGoArtifacts(output.Artifacts)
+		}
 		task.Output = output.Content
 		task.Artifacts = output.Artifacts
 
 		// Exploratory and extraction tasks (rag_index, rag_search, text_extract) do not
 		// produce executable code and should not be submitted to the software Code Reviewer.
 		// Successful execution by the task handler constitutes completion.
-		if task.TaskType != "code_gen" {
+		if llm.NormalizeTaskType(task.TaskType) != "code_gen" {
 			task.Status = StatusCompleted
 			task.LastScore = 1.0
 			task.UpdatedAt = time.Now()
@@ -726,26 +1080,92 @@ func (o *Orchestrator) executeTaskNode(ctx agent.Context, planID, taskID string)
 			return finalOut, nil
 		}
 
+		if syntaxDefects := tasks.CheckGoArtifacts(output.Artifacts, contract.ModulePath); len(syntaxDefects) > 0 {
+			feedback := "0ms Go syntax/import gate rejected output: " + strings.Join(syntaxDefects, "; ")
+			task.FeedbackHistory = append(task.FeedbackHistory, feedback)
+			task.LastError = feedback
+			task.UpdatedAt = time.Now()
+			o.mu.Unlock()
+			o.log.Warn("task rejected by 0ms go/parser syntax gate", "plan_id", planID, "task_id", taskID, "attempt", attempt, "defects", syntaxDefects)
+			if attempt < maxAttempts {
+				continue
+			}
+			escalateReason = fmt.Sprintf("Exhausted %d attempts at 0ms Go syntax gate: %s", attempt, feedback)
+			break
+		}
+
+		cumulativeArtifacts := make(map[string]string)
+		var completedTasks []*TaskNode
+		for _, completed := range o.flattenTasksLocked(plan) {
+			if completed.ID == task.ID || completed.Status != StatusCompleted {
+				continue
+			}
+			completedTasks = append(completedTasks, completed)
+		}
+		sort.SliceStable(completedTasks, func(i, j int) bool {
+			return completedTasks[i].UpdatedAt.Before(completedTasks[j].UpdatedAt)
+		})
+		for _, completed := range completedTasks {
+			for p, body := range completed.Artifacts {
+				cumulativeArtifacts[p] = body
+			}
+		}
+		for p, body := range output.Artifacts {
+			cumulativeArtifacts[p] = body
+		}
+		if vetDefects := tasks.CheckGoPackageVet(cumulativeArtifacts, contract.ModulePath); len(vetDefects) > 0 {
+			feedback := "cumulative package go vet gate rejected output: " + strings.Join(vetDefects, "; ")
+			task.FeedbackHistory = append(task.FeedbackHistory, feedback)
+			task.LastError = feedback
+			task.UpdatedAt = time.Now()
+			o.mu.Unlock()
+			o.log.Warn("task rejected by cumulative package go vet gate", "plan_id", planID, "task_id", taskID, "attempt", attempt, "defects", vetDefects)
+			if attempt < maxAttempts {
+				continue
+			}
+			escalateReason = fmt.Sprintf("Exhausted %d attempts at cumulative go vet gate: %s", attempt, feedback)
+			break
+		}
+
 		task.Status = StatusReviewing
 		task.UpdatedAt = time.Now()
 		o.rollupPlanLocked(plan)
 
 		epic, story := o.findTaskParentsLocked(plan, task.ID)
+		depArtifacts := make(map[string]string)
+		for _, depID := range task.DependsOn {
+			if dep := o.findTaskLocked(plan, depID); dep != nil {
+				for path, body := range dep.Artifacts {
+					depArtifacts[path] = body
+				}
+			}
+		}
 		reviewIn := llm.ReviewInput{
-			PlanObjective:  plan.Objective,
-			EpicTitle:      epic.Title,
-			StoryTitle:     story.Title,
-			Task:           o.taskToSpec(task),
-			Attempt:        attempt,
-			MaxAttempts:    maxAttempts,
-			Output:         task.Output,
-			PriorFeedback:  append([]string(nil), task.FeedbackHistory...),
-			Clarifications: append([]string(nil), task.Clarifications...),
+			PlanObjective:   plan.Objective,
+			ProjectContract: plan.Contract,
+			EpicTitle:       epic.Title,
+			StoryTitle:      story.Title,
+			Task:            o.taskToSpec(task),
+			Attempt:         attempt,
+			MaxAttempts:     maxAttempts,
+			Output:          task.Output,
+			PriorFeedback:   append([]string(nil), task.FeedbackHistory...),
+			Clarifications:  append([]string(nil), task.Clarifications...),
+			UpstreamExports: tasks.ExtractGoExports(depArtifacts),
 		}
 		o.mu.Unlock()
 
+		o.enterReview()
 		verdict, revErr := o.lrm.Review(ctx, reviewIn)
+		o.leaveReview()
 		if ctx.Err() != nil {
+			o.mu.Lock()
+			if task.Status == StatusRunning || task.Status == StatusReviewing {
+				task.Status = StatusPending
+				task.UpdatedAt = time.Now()
+				o.rollupPlanLocked(plan)
+			}
+			o.mu.Unlock()
 			return "", ctx.Err()
 		}
 		if revErr != nil {
@@ -927,7 +1347,24 @@ func (o *Orchestrator) spliceSubTasks(plan *PlanNode, task *TaskNode, subTasks [
 		return nil, fmt.Errorf("parent story for task %s not found", task.ID)
 	}
 
+	existingIDs := make(map[string]bool)
+	for _, existing := range o.flattenTasksLocked(plan) {
+		existingIDs[existing.ID] = true
+	}
 	idPrefix := task.ID + "."
+	for round := 2; ; round++ {
+		collision := false
+		for _, sub := range subTasks {
+			if existingIDs[idPrefix+sub.ID] {
+				collision = true
+				break
+			}
+		}
+		if !collision {
+			break
+		}
+		idPrefix = fmt.Sprintf("%s.r%d.", task.ID, round)
+	}
 	localMap := make(map[string]string, len(subTasks))
 	for _, sub := range subTasks {
 		localMap[sub.ID] = idPrefix + sub.ID
@@ -956,7 +1393,7 @@ func (o *Orchestrator) spliceSubTasks(plan *PlanNode, task *TaskNode, subTasks [
 			ID:                 newID,
 			Title:              sub.Title,
 			Description:        sub.Description,
-			TaskType:           sub.TaskType,
+			TaskType:           llm.NormalizeTaskType(sub.TaskType),
 			DependsOn:          mappedDeps,
 			AcceptanceCriteria: append([]string(nil), sub.AcceptanceCriteria...),
 			Params:             sub.Params,
@@ -983,10 +1420,12 @@ func (o *Orchestrator) spliceSubTasks(plan *PlanNode, task *TaskNode, subTasks [
 	// Snapshot original task state for full atomic rollback on validation failure
 	origDeps := append([]string(nil), task.DependsOn...)
 	origStatus := task.Status
+	origArtifacts := task.Artifacts
 	origLen := len(story.Tasks)
 
 	story.Tasks = append(story.Tasks, newNodes...)
 	task.IsJoinNode = true
+	task.Artifacts = make(map[string]string)
 	task.SubTaskIDs = make([]string, 0, len(newNodes))
 	for _, n := range newNodes {
 		task.SubTaskIDs = append(task.SubTaskIDs, n.ID)
@@ -997,12 +1436,13 @@ func (o *Orchestrator) spliceSubTasks(plan *PlanNode, task *TaskNode, subTasks [
 
 	sortedIDs, err := ValidatePlanSpec(o.planToSpecLocked(plan), o.registry)
 	if err != nil {
-		// Full rollback: restore story tasks, DependsOn, Status, IsJoinNode, SubTaskIDs
+		// Full rollback: restore story tasks, DependsOn, Status, IsJoinNode, SubTaskIDs, Artifacts
 		story.Tasks = story.Tasks[:origLen]
 		task.IsJoinNode = false
 		task.SubTaskIDs = nil
 		task.DependsOn = origDeps
 		task.Status = origStatus
+		task.Artifacts = origArtifacts
 		return nil, fmt.Errorf("spliced plan DAG invalid: %w", err)
 	}
 
@@ -1032,6 +1472,7 @@ func (o *Orchestrator) createPlanNode(spec llm.PlanSpec) *PlanNode {
 		ID:        spec.ID,
 		Title:     spec.Title,
 		Objective: spec.Objective,
+		Contract:  spec.Contract,
 		Status:    PlanStatusReady,
 		CreatedAt: now,
 		UpdatedAt: now,
@@ -1056,9 +1497,12 @@ func (o *Orchestrator) createPlanNode(spec llm.PlanSpec) *PlanNode {
 					ID:                 t.ID,
 					Title:              t.Title,
 					Description:        t.Description,
-					TaskType:           t.TaskType,
+					TaskType:           llm.NormalizeTaskType(t.TaskType),
 					DependsOn:          append([]string(nil), t.DependsOn...),
 					AcceptanceCriteria: append([]string(nil), t.AcceptanceCriteria...),
+					TargetFiles:        append([]string(nil), t.TargetFiles...),
+					EstimatedLines:     t.EstimatedLines,
+					VerificationCmd:    t.VerificationCmd,
 					Params:             t.Params,
 					Status:             StatusPending,
 					MaxAttempts:        o.maxRetries,
@@ -1084,6 +1528,21 @@ func (o *Orchestrator) blockTransitiveDependentsLocked(plan *PlanNode, rootTaskI
 			dep.Status = StatusBlocked
 			dep.UpdatedAt = now
 		}
+	}
+}
+
+func (o *Orchestrator) resetInterruptedTasksLocked(plan *PlanNode) {
+	now := time.Now()
+	changed := false
+	for _, t := range o.flattenTasksLocked(plan) {
+		if t.Status == StatusRunning || t.Status == StatusReviewing {
+			t.Status = StatusPending
+			t.UpdatedAt = now
+			changed = true
+		}
+	}
+	if changed {
+		o.rollupPlanLocked(plan)
 	}
 }
 
@@ -1138,12 +1597,12 @@ func computeAggregateStatus(statuses []string) PlanStatus {
 	switch {
 	case allCompleted:
 		return PlanStatusCompleted
+	case anyRunning:
+		return PlanStatusRunning
 	case anyFailed:
 		return PlanStatusFailed
 	case anyAwaiting:
 		return PlanStatusAwaitingClarification
-	case anyRunning:
-		return PlanStatusRunning
 	case anyReady:
 		return PlanStatusReady
 	case allBlocked:
@@ -1175,6 +1634,177 @@ func epicNodesToStatuses(epics []*EpicNode) []string {
 		res[i] = string(e.Status)
 	}
 	return res
+}
+
+func (o *Orchestrator) findFirstDeferredEpicLocked(plan *PlanNode) int {
+	for i, e := range plan.Epics {
+		taskCount := 0
+		for _, s := range e.Stories {
+			taskCount += len(s.Tasks)
+		}
+		if taskCount == 0 {
+			return i
+		}
+	}
+	return -1
+}
+
+func (o *Orchestrator) hasHaltedTaskLocked(plan *PlanNode) bool {
+	for _, t := range o.flattenTasksLocked(plan) {
+		if t.Status == StatusFailed || t.Status == StatusAwaitingClarification {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *Orchestrator) buildExistingTaskIDsLocked(plan *PlanNode) []string {
+	all := o.flattenTasksLocked(plan)
+	ids := make([]string, 0, len(all))
+	for _, t := range all {
+		ids = append(ids, t.ID)
+	}
+	return ids
+}
+
+func (o *Orchestrator) buildCapabilityList() []llm.Capability {
+	if o.registry == nil {
+		return nil
+	}
+	caps := o.registry.Capabilities()
+	out := make([]llm.Capability, 0, len(caps))
+	for k, desc := range caps {
+		out = append(out, llm.Capability{TaskType: k, Description: desc})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].TaskType < out[j].TaskType })
+	return out
+}
+
+func (o *Orchestrator) collectEpicArtifactsLocked(epic *EpicNode) (map[string]string, []string) {
+	artifacts := make(map[string]string)
+	var files []string
+	seen := make(map[string]bool)
+	for _, s := range epic.Stories {
+		for _, t := range s.Tasks {
+			for path, body := range t.Artifacts {
+				artifacts[path] = body
+				if !seen[path] {
+					seen[path] = true
+					files = append(files, path)
+				}
+			}
+		}
+	}
+	sort.Strings(files)
+	return artifacts, files
+}
+
+func (o *Orchestrator) spliceEpicLocked(plan *PlanNode, epicIdx int, spec llm.EpicSpec) error {
+	if epicIdx < 0 || epicIdx >= len(plan.Epics) {
+		return fmt.Errorf("epic index %d out of range", epicIdx)
+	}
+	epicNode := plan.Epics[epicIdx]
+	origStories := epicNode.Stories
+	origStatus := epicNode.Status
+	now := time.Now()
+
+	newStories := make([]*StoryNode, 0, len(spec.Stories))
+	for _, s := range spec.Stories {
+		storyNode := &StoryNode{
+			ID:          s.ID,
+			Title:       s.Title,
+			Description: s.Description,
+			Status:      PlanStatusReady,
+		}
+		for _, t := range s.Tasks {
+			storyNode.Tasks = append(storyNode.Tasks, &TaskNode{
+				ID:                 t.ID,
+				Title:              t.Title,
+				Description:        t.Description,
+				TaskType:           llm.NormalizeTaskType(t.TaskType),
+				DependsOn:          append([]string(nil), t.DependsOn...),
+				AcceptanceCriteria: append([]string(nil), t.AcceptanceCriteria...),
+				TargetFiles:        append([]string(nil), t.TargetFiles...),
+				EstimatedLines:     t.EstimatedLines,
+				VerificationCmd:    t.VerificationCmd,
+				Params:             t.Params,
+				Status:             StatusPending,
+				MaxAttempts:        o.maxRetries,
+				Artifacts:          make(map[string]string),
+				CreatedAt:          now,
+				UpdatedAt:          now,
+			})
+		}
+		newStories = append(newStories, storyNode)
+	}
+	epicNode.Stories = newStories
+	epicNode.Status = PlanStatusReady
+
+	if _, err := ValidatePlanSpec(o.planToSpecLocked(plan), o.registry); err != nil {
+		epicNode.Stories = origStories
+		epicNode.Status = origStatus
+		return err
+	}
+	o.rollupPlanLocked(plan)
+	return nil
+}
+
+func taskDirSet(files []string) map[string]bool {
+	dirs := make(map[string]bool)
+	for _, f := range files {
+		norm := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(f)), "./")
+		if norm == "" || norm == "." {
+			continue
+		}
+		dirs[filepath.Dir(norm)] = true
+	}
+	return dirs
+}
+
+func sharesAnyDir(dirs map[string]bool, targetFiles []string, artifacts map[string]string) bool {
+	for _, f := range targetFiles {
+		norm := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(f)), "./")
+		if dirs[filepath.Dir(norm)] {
+			return true
+		}
+	}
+	for f := range artifacts {
+		norm := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(f)), "./")
+		if dirs[filepath.Dir(norm)] {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *Orchestrator) ensureGoModArtifactLocked(plan *PlanNode) {
+	var firstGoTask *TaskNode
+	hasGoMod := false
+	for _, t := range o.flattenTasksLocked(plan) {
+		if t.Status != StatusCompleted {
+			continue
+		}
+		for p := range t.Artifacts {
+			norm := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(p)), "./")
+			if norm == "go.mod" {
+				hasGoMod = true
+			}
+			if firstGoTask == nil && strings.HasSuffix(strings.ToLower(norm), ".go") {
+				firstGoTask = t
+			}
+		}
+	}
+	if hasGoMod || firstGoTask == nil {
+		return
+	}
+	mod := strings.TrimSpace(plan.Contract.ModulePath)
+	if mod == "" {
+		mod = llm.DefaultModulePath(plan.Title)
+	}
+	if firstGoTask.Artifacts == nil {
+		firstGoTask.Artifacts = make(map[string]string)
+	}
+	firstGoTask.Artifacts["go.mod"] = fmt.Sprintf("module %s\n\ngo 1.22\n", mod)
 }
 
 func (o *Orchestrator) flattenTasksLocked(plan *PlanNode) []*TaskNode {
@@ -1221,6 +1851,9 @@ func (o *Orchestrator) taskToSpec(t *TaskNode) llm.TaskSpec {
 		TaskType:           t.TaskType,
 		DependsOn:          append([]string(nil), t.DependsOn...),
 		AcceptanceCriteria: append([]string(nil), t.AcceptanceCriteria...),
+		TargetFiles:        append([]string(nil), t.TargetFiles...),
+		EstimatedLines:     t.EstimatedLines,
+		VerificationCmd:    t.VerificationCmd,
 		Params:             t.Params,
 	}
 }
@@ -1230,6 +1863,7 @@ func (o *Orchestrator) planToSpecLocked(p *PlanNode) llm.PlanSpec {
 		ID:        p.ID,
 		Title:     p.Title,
 		Objective: p.Objective,
+		Contract:  p.Contract,
 	}
 	for _, e := range p.Epics {
 		epicSpec := llm.EpicSpec{

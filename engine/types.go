@@ -45,6 +45,9 @@ type TaskNode struct {
 	TaskType           string            `json:"task_type"`
 	DependsOn          []string          `json:"depends_on"`
 	AcceptanceCriteria []string          `json:"acceptance_criteria"`
+	TargetFiles        []string          `json:"target_files,omitempty"`
+	EstimatedLines     int               `json:"estimated_lines,omitempty"`
+	VerificationCmd    string            `json:"verification_cmd,omitempty"`
 	Params             json.RawMessage   `json:"params,omitempty"`
 	Status             TaskStatus        `json:"status"`
 	Attempts           int               `json:"attempts"`
@@ -83,13 +86,14 @@ type EpicNode struct {
 
 // PlanNode is the top-level execution tree for an orchestration run.
 type PlanNode struct {
-	ID        string      `json:"id"`
-	Title     string      `json:"title"`
-	Objective string      `json:"objective"`
-	Status    PlanStatus  `json:"status"`
-	Epics     []*EpicNode `json:"epics"`
-	CreatedAt time.Time   `json:"created_at"`
-	UpdatedAt time.Time   `json:"updated_at"`
+	ID        string              `json:"id"`
+	Title     string              `json:"title"`
+	Objective string              `json:"objective"`
+	Contract  llm.ProjectContract `json:"project_contract,omitempty"`
+	Status    PlanStatus          `json:"status"`
+	Epics     []*EpicNode         `json:"epics"`
+	CreatedAt time.Time           `json:"created_at"`
+	UpdatedAt time.Time           `json:"updated_at"`
 }
 
 // ---------------------------------------------------------------------------
