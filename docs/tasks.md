@@ -6,7 +6,7 @@ The `tasks` package implements the extensible task execution pipeline. It provid
 
 ## 1. Task Execution Interface
 
-Task execution is isolated from the orchestration state machine via the [`TaskHandler`](file:///home/jfisher/projects/GoOrchestrator/tasks/registry.go#L24) interface:
+Task execution is isolated from the orchestration state machine via the [`TaskHandler`](../tasks/registry.go) interface:
 
 ```go
 type TaskHandler interface {
@@ -16,17 +16,19 @@ type TaskHandler interface {
 ```
 
 ### Context Passing via `TaskInput`
-Workers receive strictly scoped, targeted context ([`TaskInput`](file:///home/jfisher/projects/GoOrchestrator/tasks/registry.go#L8)):
+Workers receive strictly scoped, targeted context ([`TaskInput`](../tasks/registry.go)):
 - `TaskID`, `Title`, `Description`: The task specification.
-- `TaskType`: The registered handler identifier.
+- `TaskType`: The registered handler identifier (`"code_gen"`, `"text_extract"`, `"rag_ingest"`, `"rag_search"`).
 - `Params`: Type-specific raw JSON parameters (e.g. filename, target language, fields).
+- `ProjectContract`: Global module path, language version, and architectural invariants shared across the plan.
 - `UpstreamOutputs`: A map of `taskID -> output` containing the primary outputs of **direct upstream dependencies only**.
-- `Feedback`: The chronological history of reviewer feedback from previous rejected attempts.
+- `UpstreamExports`: Same-package Go exported symbol signatures extracted in 0ms via `go/ast` (`ExtractGoExports`) to prevent redeclaration and interface drift.
+- `Feedback`: The chronological history of reviewer feedback and deterministic gate errors from previous rejected attempts.
 - `Clarifications`: User-submitted clarification statements.
 - `Attempt`: The current execution attempt number.
 
 ### Standardized `TaskOutput`
-Handlers return structured artifacts ([`TaskOutput`](file:///home/jfisher/projects/GoOrchestrator/tasks/registry.go#L18)):
+Handlers return structured artifacts ([`TaskOutput`](../tasks/registry.go)):
 - `Content`: The primary output string or JSON payload presented to downstream tasks and reviewers.
 - `Artifacts`: Key-value map of file paths to generated source code or file contents (`map[string]string`).
 - `Metadata`: Handler-specific execution diagnostics.
@@ -35,7 +37,7 @@ Handlers return structured artifacts ([`TaskOutput`](file:///home/jfisher/projec
 
 ## 2. Thread-Safe Registry: `Registry`
 
-The [`Registry`](file:///home/jfisher/projects/GoOrchestrator/tasks/registry.go#L30) manages the mapping of task type strings (e.g. `"code_gen"`, `"text_extract"`) to handler implementations using an internal `sync.RWMutex`.
+The [`Registry`](../tasks/registry.go) manages the mapping of task type strings (e.g. `"code_gen"`, `"text_extract"`, `"rag_ingest"`, `"rag_search"`) to handler implementations using an internal `sync.RWMutex`.
 
 Key operations:
 - `Register(taskType string, handler TaskHandler)`: Registers a handler.
@@ -46,7 +48,7 @@ Key operations:
 
 ## 3. Concrete Handlers
 
-### `CodeGenHandler` ([`tasks/codegen.go`](file:///home/jfisher/projects/GoOrchestrator/tasks/codegen.go))
+### `CodeGenHandler` ([`tasks/codegen.go`](../tasks/codegen.go))
 The `CodeGenHandler` synthesizes source code, unit tests, and interface implementations using the Small Task Model (`workerClient`).
 
 #### Input Parameters (`CodeGenParams`)
@@ -55,14 +57,24 @@ The `CodeGenHandler` synthesizes source code, unit tests, and interface implemen
 - `package`: Package name for modular languages (e.g. `"limiter"`).
 
 #### Execution Behavior
-1. Formats upstream interface contracts and outputs into prompt context.
-2. Incorporates prior reviewer feedback (flagging them as mandatory fixes).
-3. Requests a JSON payload containing file paths and complete code without stubs or placeholders.
-4. Populates `TaskOutput.Artifacts` with the synthesized files.
+1. Formats `ProjectContract`, upstream interface contracts, and same-package `UpstreamExports` ("No Redeclaration" rule) into prompt context.
+2. Incorporates prior reviewer feedback and deterministic Go gate errors (flagging them as mandatory fixes).
+3. Requests raw fenced file blocks (`=== FILE: path/to/file.go ===` with `JSONMode: false`, `MaxTokens: 8192`) to avoid JSON-escaping corruption, while retaining JSON payload parsing as a fallback.
+4. Supports Emit-or-Reject (`BLOCKED: <reason>`) when an upstream dependency or requirement makes a file impossible to synthesize safely.
+5. Populates `TaskOutput.Artifacts` with the synthesized files.
 
 ---
 
-### `TextExtractHandler` ([`tasks/extract.go`](file:///home/jfisher/projects/GoOrchestrator/tasks/extract.go))
+### Deterministic Go Quality Gates ([`tasks/go_syntax_gate.go`](../tasks/go_syntax_gate.go))
+Before the LRM Reviewer Hat evaluates Go artifacts, the engine runs deterministic 0ms/offline checks:
+1. **`RepairGoArtifacts`**: Auto-repairs common LLM formatting quirks (such as `)\n{` -> `) {`), cleans imports (`repairGoImports`), and runs `go/format.Source`.
+2. **`CheckGoArtifacts`**: Validates single-file Go syntax via `go/parser.ParseFile`, checks forbidden import substrings, and includes offending source-line snippets on failure.
+3. **`CheckGoPackageVet`**: Materializes cumulative completed artifacts + the current task's artifacts (auto-seeding `go.mod` from `ProjectContract.ModulePath` if absent) and runs duplicate-declaration detection, offline `go vet ./...`, and `go test -timeout 15s ./...`.
+4. **`ExtractGoExports` & `HasContractDrift`**: 0ms `go/ast` symbol extraction used both for same-package `UpstreamExports` injection and to skip unnecessary LLM delta reconciliation during 1-Epic Lookahead.
+
+---
+
+### `TextExtractHandler` ([`tasks/extract.go`](../tasks/extract.go))
 The `TextExtractHandler` processes unstructured documents and large text bodies, extracting structured data points and insights via chunked analysis.
 
 #### Input Parameters (`TextExtractParams`)

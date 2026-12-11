@@ -32,6 +32,7 @@ classDiagram
         -repairAttempts int
         +Converse(ctx context.Context, in ConversationInput) (ConversationReply, error)
         +DraftPlan(ctx context.Context, in PlanningInput) (PlanSpec, error)
+        +ReconcileEpic(ctx context.Context, in EpicReconcileInput) (PlanSpec, error)
         +Triage(ctx context.Context, in TriageInput) (Remediation, error)
         +Review(ctx context.Context, in ReviewInput) (ReviewVerdict, error)
         +InterpretClarification(ctx context.Context, in ClarificationInput) (ClarificationInterpretation, error)
@@ -46,7 +47,7 @@ classDiagram
 
 ## 1. Unified Interface: `LLMClient`
 
-All model invocations flow through a single, concurrent-safe interface defined in [`llm/client.go`](file:///home/jfisher/projects/GoOrchestrator/llm/client.go):
+All model invocations flow through a single, concurrent-safe interface defined in [`llm/client.go`](../llm/client.go):
 
 ```go
 type LLMClient interface {
@@ -55,14 +56,14 @@ type LLMClient interface {
 ```
 
 ### Request and Response Structure
-- [`CompletionRequest`](file:///home/jfisher/projects/GoOrchestrator/llm/client.go#L34):
+- [`CompletionRequest`](../llm/client.go):
   - `Model`: Optional model identifier override.
   - `Messages`: Chronological message transcript (`system`, `user`, `assistant`).
   - `Temperature` & `MaxTokens`: Sampling controls.
   - `JSONMode`: Requests JSON-constrained completion.
-  - `Tag`: Non-wire caller identification tag (e.g. `lrm:reviewer`, `worker:code_gen`). Used for logging and deterministic mock dispatch.
+  - `Tag`: Non-wire caller identification tag (e.g. `lrm:reviewer`, `lrm:tech_lead`, `worker:code_gen`). Used for logging and deterministic mock dispatch.
   - `Metadata`: Structured, non-wire context hints (e.g. task IDs, fields, attempt counts) consumed by mocks and observability layers.
-- [`CompletionResponse`](file:///home/jfisher/projects/GoOrchestrator/llm/client.go#L60):
+- [`CompletionResponse`](../llm/client.go):
   - `Content`: Primary completion text or JSON payload.
   - `Usage`: Token accounting (`PromptTokens`, `CompletionTokens`, `TotalTokens`).
   - `Latency`: Duration of the call.
@@ -71,29 +72,31 @@ type LLMClient interface {
 
 ## 2. Multi-Hat Persona Engine: `LRMPersonaEngine`
 
-The [`LRMPersonaEngine`](file:///home/jfisher/projects/GoOrchestrator/llm/lrm.go) wraps a single underlying `lrmClient`. By dynamically swapping cognitive hats (system prompts, sampling parameters, and output contracts), it allows one model to fulfill diverse reasoning responsibilities:
+The [`LRMPersonaEngine`](../llm/lrm.go) wraps a single underlying `lrmClient`. By dynamically swapping cognitive hats (system prompts, sampling parameters, and output contracts), it allows one model to fulfill diverse reasoning responsibilities:
 
 ### Cognitive Hats & Contracts
 
 | Hat | Persona Purpose | Primary Method | Output Type |
 | :--- | :--- | :--- | :--- |
-| **Conversational** | Live status answers, blocker explanation, directive detection | `Converse()` | [`ConversationReply`](file:///home/jfisher/projects/GoOrchestrator/llm/schema.go#L95) |
-| **Planner** | Decomposes directives into DAG-based Epics, Stories, and Tasks | `DraftPlan()` | [`PlanSpec`](file:///home/jfisher/projects/GoOrchestrator/llm/schema.go#L44) |
-| **Reviewer** | Validates worker outputs against task acceptance criteria | `Review()` | [`ReviewVerdict`](file:///home/jfisher/projects/GoOrchestrator/llm/schema.go#L64) |
-| **Project Manager** | Triages repeatedly failing or ambiguous tasks | `Triage()` | [`Remediation`](file:///home/jfisher/projects/GoOrchestrator/llm/schema.go#L84) |
-| **Conversational** (Op: Clarification) | Folds user answers into amended, self-contained task specs | `InterpretClarification()` | [`ClarificationInterpretation`](file:///home/jfisher/projects/GoOrchestrator/llm/schema.go#L102) |
+| **Conversational** | Live status answers, blocker explanation, directive detection | `Converse()` | [`ConversationReply`](../llm/schema.go) |
+| **Planner** | Decomposes directives into DAG-based Epics, Stories, Tasks & `ProjectContract` | `DraftPlan()` | [`PlanSpec`](../llm/schema.go) |
+| **Tech Lead** | Pre-decomposes deferred Epics and reconciles delta drift during 1-Epic Lookahead | `ReconcileEpic()` | [`PlanSpec`](../llm/schema.go) |
+| **Reviewer** | Validates worker outputs against task acceptance criteria & `UpstreamExports` | `Review()` | [`ReviewVerdict`](../llm/schema.go) |
+| **Project Manager** | Triages repeatedly failing or ambiguous tasks | `Triage()` | [`Remediation`](../llm/schema.go) |
+| **Conversational** (Op: Clarification) | Folds user answers into amended, self-contained task specs | `InterpretClarification()` | [`ClarificationInterpretation`](../llm/schema.go) |
 
-### Self-Repair Loop
+### Self-Repair & Schema Hardening
 Models can occasionally emit malformed JSON or violate required schema fields. The `wear[T]()` function incorporates an automated self-repair loop:
-1. Strips markdown fences and isolates top-level JSON objects using [`ExtractJSON`](file:///home/jfisher/projects/GoOrchestrator/llm/jsonutil.go#L12).
-2. Unmarshals into the strongly-typed target struct and executes semantic validation.
-3. If validation fails, feeds the model's output and the exact validation error back to the assistant in a correction turn (`WithRepairAttempts`, default: 2).
+1. Strips markdown fences and isolates top-level JSON objects using [`ExtractJSON`](../llm/jsonutil.go).
+2. In `ParsePlanSpec`, inspects trailing non-whitespace remainder after `ExtractJSON` and rejects truncated/malformed plans instead of silently dropping later Epics, hoists accidentally nested epics (`hoistNestedEpics`), and normalizes `task_type` (`NormalizeTaskType`).
+3. Unmarshals into the strongly-typed target struct and executes semantic validation (`ValidatePlanSpec`).
+4. If validation fails, feeds the model's output and the exact validation error back to the assistant in a correction turn (`WithRepairAttempts`, default: 2).
 
 ---
 
 ## 3. HTTP Transport Client
 
-The [`httpClient`](file:///home/jfisher/projects/GoOrchestrator/llm/http.go) speaks the standard OpenAI-compatible `/v1/chat/completions` API protocol (compatible with vLLM, Ollama, llama.cpp, LocalAI, TGI, and cloud providers).
+The [`httpClient`](../llm/http.go) speaks the standard OpenAI-compatible `/v1/chat/completions` API protocol (compatible with vLLM, Ollama, llama.cpp, LocalAI, TGI, and cloud providers).
 
 Features:
 - Configurable timeouts and connection pooling via `*http.Client`.

@@ -42,8 +42,8 @@ flowchart TD
     end
 
     subgraph HardwareExecution ["Heterogeneous Hardware Fleet"]
-        NPU["AMD XDNA 2 NPU (Ryzen AI :8001)<br/>Serial Queue (batch=1) | <= 8192 tokens"]
-        GPU["Remote GPU Fleet (Desktop Radeon 9070XT)<br/>Full Context (32k/64k) | > 8192 tokens"]
+        GPU_LOCAL["Local GPU (gpu-local / Strix Halo iGPU)<br/>131k Context | Weight 1.0 | Reviewer + Lookahead + Escalation"]
+        GPU_SURGE["Remote Surge GPU Fleet (e.g. Desktop Radeon 9070XT)<br/>Weight 2.0 | Attempts 1–2 Surge + Failover"]
         ZEN5["Zen 5 CPU Cluster<br/>nomic-embed + bge-reranker + Qdrant"]
     end
 
@@ -144,19 +144,30 @@ go test -count=1 ./...
 
 | Tool | Parameters | Description |
 | :--- | :--- | :--- |
-| `draft_plan` | `title`, `objective`, `epics` | Validates acyclic DAG plan and registers it as a draft awaiting user approval. |
-| `approve_plan` | `plan_id` | Approves a validated draft and launches execution across the NPU/GPU fleet. |
+| `draft_plan` | `title`, `objective`, `project_contract`, `epics` | Validates acyclic DAG plan, `ProjectContract`, and 5-Minute MR atomicity rules, registering a draft awaiting approval. |
+| `approve_plan` | `plan_id` | Approves a validated draft and launches DAG execution with 1-Epic Lookahead pipelining across the GPU fleet. |
 | `get_plan_status` | `plan_id` | Inspects real-time execution status, leaf tasks, retries, and generated artifacts. |
-| `list_workers` | *(none)* | Queries registered hardware workers, context ceilings, and telemetry. |
+| `get_execution_status` | `plan_id`, `wait_seconds` | Long-polls execution status (`wait_seconds` clamped to prevent spin-polling). |
+| `update_task` | `plan_id`, `task_id`, ... | Updates or remediates a task before or during execution. |
+| `list_workers` | *(none)* | Queries registered hardware workers, weights, context ceilings, and telemetry. |
 | `rag_search` | `query`, `collection`, `top_k` | Runs vector search with cross-encoder reranking over local documentation and code. |
+| `ingest_file` | `path`, `collection` | Ingests a local file into the Qdrant RAG collection. |
 
-### REST Endpoints
+> **MCP SSE Server:** The same orchestrator toolset is exposed via `/mcp/sse` and `/mcp/messages` using the `strix_orchestrator_*` namespace.
+
+### REST & Proxy Endpoints
 
 | Endpoint | Method | Description |
 | :--- | :--- | :--- |
+| `/v1/chat/completions` | `POST` | Smart Gateway Proxy: strips reasoning blocks, compacts history across tool-call boundaries, and offloads >32KB attachments to `/data`. |
 | `/api/*` | `GET`, `POST` | ADK REST & SSE Streaming protocol for client applications. |
-| `/api/v1/workers` | `GET` | Returns list of registered worker nodes and their active status. |
-| `/api/v1/workers` | `POST` | Registers a new remote GPU worker (e.g. desktop 9070XT) into the router. |
+| `/api/v1/workers` | `GET`, `POST` | Lists or registers remote GPU worker nodes (with optional `weight` for surge routing). |
+| `/api/v1/plans/{planID}` | `GET` | Returns real-time plan state and task graph status. |
+| `/api/v1/plans/{planID}/artifacts` | `GET` | Returns materialized artifacts for a plan. |
+| `/api/v1/plans/{planID}/pause` | `POST` | Pauses execution of an active plan. |
+| `/api/v1/plans/{planID}/resume` | `POST` | Resumes a paused plan. |
+| `/api/v1/plans/{planID}/clarify` | `POST` | Submits human clarification to unblock a paused task and redirect downstream joins. |
+| `/mcp/sse`, `/mcp/messages` | `GET`, `POST` | MCP SSE transport for external agent clients. |
 | `/healthz` | `GET` | Health check (`{"status":"ok","framework":"google-adk-v2"}`). |
 
 ---
@@ -165,29 +176,34 @@ go test -count=1 ./...
 
 ```
 orchestrator/
-├── main.go                     # Entrypoint: ADK REST server, WorkerRouter, Kahn engine
+├── main.go                     # Entrypoint: ADK REST server, Gateway Proxy, MCP SSE, WorkerRouter
 ├── agent/
 │   ├── chat.go                 # Root Conversational Liaison Agent (llmagent.New)
-│   └── tools.go                # ADK Function Tools (draft_plan, approve_plan, rag_search, etc.)
+│   ├── mcp.go                  # MCP SSE server exposing strix_orchestrator_* tools
+│   └── tools.go                # ADK Function Tools (draft_plan, approve_plan, get_execution_status, rag_search, etc.)
+├── gateway/
+│   └── proxy.go                # Smart Gateway Proxy (/v1/chat/completions compaction, offloading, SSE feed)
 ├── engine/
-│   ├── dag.go                  # Kahn's topological scheduler & cycle validator
-│   ├── orchestrator.go         # Actor event loop, task execution, and Reviewer/PM escalation
-│   ├── worker_router.go        # Context-aware worker dispatch (NPU vs. 9070XT)
-│   └── types.go                # Plan, Task, and Actor Event definitions
+│   ├── dag.go                  # Kahn's topological scheduler, cycle & 5-Minute MR atomicity validator
+│   ├── orchestrator.go         # Actor loop, 1-Epic Lookahead, Reviewer priority lane, JoinNode & Go gates
+│   ├── worker_router.go        # Weight-aware surge dispatch, Attempt 3+ escalation, remote failover
+│   └── types.go                # Plan, ProjectContract, Task, and Actor Event definitions
 ├── llm/
 │   ├── client.go               # LLMClient interface & transport abstraction
-│   ├── lrm.go                  # Multi-hat persona engine (Reviewer & PM hats)
-│   ├── schema.go               # Structured plan, review, and remediation schemas
+│   ├── lrm.go                  # Multi-hat persona engine (Planner, Tech Lead, Reviewer, PM hats)
+│   ├── schema.go               # Structured plan, ProjectContract, reconcile & remediation schemas
 │   └── mock.go                 # Deterministic offline mock for millisecond unit tests
 ├── rag/
 │   └── client.go               # Zen 5 Embedding, Reranking, and Qdrant vector client
 ├── tasks/
 │   ├── registry.go             # TaskHandler interface & thread-safe registry
-│   ├── codegen.go              # Leaf code generator handler
+│   ├── codegen.go              # Raw fenced-block CodeGenHandler with Emit-or-Reject BLOCKED handling
+│   ├── go_syntax_gate.go       # 0ms Go syntax repair, cumulative go vet/test gate & go/ast export diff
 │   ├── extract.go              # Leaf text extraction handler
 │   └── rag.go                  # Ingestion & search task handlers
 └── builder/
-    └── Dockerfile              # Multi-stage static FROM scratch container (~13MB)
+    ├── Dockerfile              # Multi-stage static FROM scratch container (~13MB)
+    └── Makefile.golang         # Go build, static binary, test, coverage, and Docker targets (-> builder/bin/)
 ```
 
 ---

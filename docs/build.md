@@ -4,19 +4,21 @@ This guide covers building the `GoOrchestrator` binary on host systems, static c
 
 ---
 
-## 1. Build Targets (`Makefile`)
+## 1. Build Targets (`builder/Makefile.golang`)
 
-The root [`Makefile`](../Makefile) standardizes builds, tests, and cleanup into `./build`:
+The [`builder/Makefile.golang`](../builder/Makefile.golang) standardizes builds, tests, and cleanup into `builder/bin/`:
 
 | Target | Command | Description |
 | :--- | :--- | :--- |
-| `make build` | `go build -trimpath -ldflags "-s -w"` | Compiles standard binary into `./build/orchestrator` using host Go toolchain. |
-| `make build-static` | `CGO_ENABLED=0 go build ...` | Compiles a statically linked, CGO-disabled binary into `./build/orchestrator`. |
-| `make docker-build` | `docker build -f builder/Dockerfile` | Builds the ultra-minimal `FROM scratch` Docker container (~13MB). |
+| `make build` | `go build -trimpath -ldflags "-s -w"` | Compiles standard binary into `builder/bin/orchestrator` using host Go toolchain. |
+| `make build-static` | `CGO_ENABLED=0 go build ...` | Compiles a statically linked, CGO-disabled binary into `builder/bin/orchestrator`. |
+| `make docker-build` | `docker build -f builder/Dockerfile` | Builds the ultra-minimal `FROM scratch` Docker container (`go-orchestrator:latest`, ~13MB). |
 | `make test` | `go test -v -count=1 ./...` | Runs all unit and integration tests across all packages. |
-| `make test-coverage` | `go test -coverprofile=...` | Runs test suite and outputs coverage metrics to `./build/coverage.out`. |
-| `make clean` | `rm -rf ./build` | Removes `./build` directory and all compiled artifacts. |
+| `make test-coverage` | `go test -coverprofile=...` | Runs test suite and outputs coverage metrics to `builder/bin/coverage.out`. |
+| `make clean` | `rm -rf ./builder/bin` | Removes `builder/bin/` directory and all compiled artifacts. |
 | `make help` | `make help` | Prints the list of available targets. |
+
+> Run from the `orchestrator/` directory via `make -f builder/Makefile.golang <target>`.
 
 ---
 

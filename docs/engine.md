@@ -6,7 +6,7 @@ The `engine` package is the core execution kernel of `GoOrchestrator`. It implem
 
 ## 1. Actor State Machine & Event Loop
 
-The engine strictly adheres to the **single-writer actor pattern**. The event loop in [`engine.Orchestrator.RunEventLoop`](file:///home/jfisher/projects/GoOrchestrator/engine/orchestrator.go#L44) is the sole owner of mutable plan and task state, consuming events from `eventCh chan any`.
+The engine strictly adheres to the **single-writer actor pattern**. The event loop in [`engine.Orchestrator`](../engine/orchestrator.go) is the sole owner of mutable plan and task state, consuming events from `eventCh chan any`.
 
 ```mermaid
 sequenceDiagram
@@ -58,13 +58,15 @@ sequenceDiagram
 
 ## 2. DAG Scheduling & Topological Validation
 
-All plan structures (initial plans, updates, and spliced sub-graphs) are validated using **Kahn's algorithm** in [`engine/dag.go`](file:///home/jfisher/projects/GoOrchestrator/engine/dag.go):
+All plan structures (initial plans, updates, and spliced sub-graphs) are validated using **Kahn's algorithm** and atomicity rules in [`engine/dag.go`](../engine/dag.go):
 
 1. **Unique IDs:** Ensures every task ID is non-empty and unique across the entire plan.
-2. **Type Registration:** Verifies that every task specifies a `task_type` registered in [`tasks.Registry`](file:///home/jfisher/projects/GoOrchestrator/tasks/registry.go).
+2. **Type Registration:** Verifies that every task specifies a valid `task_type` registered in [`tasks.Registry`](../tasks/registry.go) (normalized via `llm.NormalizeTaskType`).
 3. **Reference Integrity:** Checks that all IDs in `depends_on` exist in the active plan.
 4. **Self-Dependency Check:** Disallows `task.id == dep.id`.
-5. **Cycle Detection & Topological Sort:**
+5. **Empty Story Guard:** `ValidatePlanSpec` rejects empty stories (stories with 0 tasks), while still allowing deferred Epics with 0 stories for 1-Epic Lookahead.
+6. **5-Minute MR Atomicity Gate (`CheckPlanAtomicity`):** Rejects oversized leaf tasks (>2 target files, >150 estimated lines, or >=3 architectural concerns), with `isDedicatedTestTask` exempting 1–2 file `*_test.go` tasks.
+7. **Cycle Detection & Topological Sort:**
    - Computes in-degrees for all nodes and constructs adjacency lists.
    - Enqueues nodes with in-degree 0 into a deterministic queue.
    - Pops nodes, decrements downstream in-degrees, and appends to the sorted list.
@@ -72,17 +74,31 @@ All plan structures (initial plans, updates, and spliced sub-graphs) are validat
 
 ---
 
+## 2a. Weight-Aware Surge Routing, Escalation & 1-Epic Lookahead
+
+- **Worker Routing ([`engine/worker_router.go`](../engine/worker_router.go)):**
+  - `WorkerNode` carries a `Weight float64` (defaulting to `2.0` for `"remote"` surge workers and `1.0` for `"local"`/`gpu-local`), preserved across 30s heartbeats.
+  - `SelectWorker` prefers available headroom (`ActiveJobs < Concurrency`), then worker type rank, then higher `Weight`.
+  - **Attempt 3+ Escalation:** Tasks on Attempt 3 or higher escalate directly to `"local"` (`gpu-local`).
+  - **Offline Failover:** If a `"remote"` worker fails or becomes unreachable, `WorkerRouter` marks it offline and fails over cleanly to `"local"`.
+- **1-Epic Lookahead & Reviewer Priority Gate ([`engine/orchestrator.go`](../engine/orchestrator.go)):**
+  - When a plan uses staggered Epic stubs (Epic 1 populated, Epics 2..N deferred), the engine pre-decomposes deferred Epics in parallel while Epic `N` executes.
+  - A **Reviewer Priority Lane** (`enterReview` / `leaveReview` / `waitForIdleReviewLane`) ensures speculative Lookahead never delays active Reviewer verdicts on `gpu-local`.
+  - Before calling the LLM Tech Lead `ReconcileEpic`, `HasContractDrift` runs a 0ms `go/ast` export diff against `ProjectContract`; if zero drift occurred, the LLM delta pass is skipped entirely.
+
+---
+
 ## 3. Dynamic Sub-Task Splicing (`ActionSplit`)
 
 When a task repeatedly fails because the scope is too broad for the small worker model in a single shot, the Project Manager Hat can issue an `ActionSplit` remediation.
 
-The engine executes atomic DAG splicing via [`spliceSubTasks`](file:///home/jfisher/projects/GoOrchestrator/engine/orchestrator.go#L446):
+The engine executes atomic DAG splicing via [`spliceSubTasks`](../engine/orchestrator.go):
 1. **Namespacing:** Sub-tasks are prefixed with the original task ID (e.g. `T1.s1`, `T1.s2`).
 2. **Dependency Inheritance:** Sub-tasks with no dependencies automatically inherit `T1`'s original upstream dependencies.
 3. **Join Node Transformation:** `T1` transforms into a join node (`IsJoinNode = true`) whose `depends_on` points to the terminal sub-tasks.
 4. **Transparent Downstream Compatibility:** Downstream dependents of `T1` remain untouched—they continue waiting on `T1`.
 5. **Atomic Re-Validation:** The spliced plan is verified via `ValidatePlanSpec`. If validation fails, the splice is rolled back and the task falls back to `ActionClarify`.
-6. **Automatic Join Resolution:** When all child sub-tasks complete, the join node automatically marks itself `StatusCompleted` without invoking another worker.
+6. **Automatic Join Resolution & Artifact Merging:** When all child sub-tasks complete, the join node merges their artifacts and marks itself `StatusCompleted` without invoking another worker. If a clarification unblocks a failed sub-task, `ApplyClarification` redirects the join node appropriately.
 
 ---
 

@@ -72,11 +72,12 @@ Detailed module documentation is organized into dedicated reference guides:
 
 | Module | Purpose | Documentation |
 | :--- | :--- | :--- |
-| **`agent`** | Google ADK Go v2 Conversational Liaison (`llmagent.New`) and Function Tools (`functiontool.New`) | [README](../README.md) |
-| **`engine`** | Actor event loop, Kahn's algorithm DAG validation, WorkerRouter, and remediation loop | [Engine Actor & DAG Scheduler](engine.md) |
-| **`tasks`** | Domain-agnostic task handler registry, code generation, text extraction, and RAG pipelines | [Task Pipeline & Handlers](tasks.md) |
+| **`agent`** | Google ADK Go v2 Conversational Liaison (`llmagent.New`), Function Tools, and MCP SSE (`agent/mcp.go`) | [README](../README.md) |
+| **`gateway`** | Smart Gateway Proxy (`/v1/chat/completions` thought stripping, compaction, >32KB offloading) | [README](../README.md) |
+| **`engine`** | Actor event loop, Kahn's DAG + 5-Minute MR validator, `Weight`-aware `WorkerRouter`, 1-Epic Lookahead | [Engine Actor & DAG Scheduler](engine.md) |
+| **`tasks`** | Thread-safe handler registry, raw fenced `CodeGenHandler`, 0ms Go syntax/vet/test gates, RAG | [Task Pipeline & Handlers](tasks.md) |
 | **`rag`** | Local Zen 5 embedding, cross-encoder reranking, and Qdrant vector database client | [README](../README.md) |
-| **`llm`** | Transport abstractions, Reviewer/Project Manager hats, schemas, and deterministic mock | [Dual-Tier LLM Architecture](llm.md) |
+| **`llm`** | Transport abstractions, Planner/Tech Lead/Reviewer/PM hats, `ProjectContract`, and deterministic mock | [Dual-Tier LLM Architecture](llm.md) |
 
 ---
 
@@ -84,16 +85,17 @@ Detailed module documentation is organized into dedicated reference guides:
 
 ### 1. Dual-Tier Cognitive Separation
 High-level strategic reasoning is decoupled from granular task execution:
-- **Large Reasoning Model (LRM):** A single powerful model wearing four distinct cognitive hats ([`llm.LRMPersonaEngine`](file:///home/jfisher/projects/GoOrchestrator/llm/lrm.go)):
+- **Large Reasoning Model (LRM):** A single powerful model wearing distinct cognitive hats ([`llm.LRMPersonaEngine`](../llm/lrm.go)):
   1. *Conversational Hat*: Understands live system state snapshots, answers status questions, explains blockers, and classifies directives.
-  2. *Planner Hat*: Converts user objectives into hierarchical plans (**Epics -> Stories -> Tasks**) forming a verifiable DAG.
-  3. *Reviewer Hat*: Evaluates task outputs against objective acceptance criteria and scores quality.
-  4. *Project Manager Hat*: Triages failed tasks, executing dynamic DAG re-decomposition (`split`) or pausing for targeted user input (`clarify`).
+  2. *Planner Hat*: Converts user objectives into hierarchical plans (**Epics -> Stories -> Tasks**) with a `ProjectContract` forming a verifiable DAG.
+  3. *Tech Lead Hat*: Pre-decomposes deferred Epics and reconciles delta drift during 1-Epic Lookahead pipelining.
+  4. *Reviewer Hat*: Evaluates task outputs against objective acceptance criteria and `UpstreamExports`, and scores quality.
+  5. *Project Manager Hat*: Triages failed tasks, executing dynamic DAG re-decomposition (`split`) or pausing for targeted user input (`clarify`).
 - **Small Task Model (Worker):** A fast tactical model that executes individual leaf tasks in complete isolation using only targeted local context (task specification, direct upstream outputs, and prior reviewer retry feedback).
 
 ### 2. Single-Writer Actor Model
 The engine avoids data races and mutex contention:
-- The actor loop in [`engine.Orchestrator`](file:///home/jfisher/projects/GoOrchestrator/engine/orchestrator.go) exclusively mutates the plan tree and DAG state.
+- - The actor loop in [`engine.Orchestrator`](../engine/orchestrator.go) exclusively mutates the plan tree and DAG state.
 - External callers (HTTP requests, workers, LRM reasoning routines) interact with the state machine strictly by passing event structs over `eventCh chan any`.
 - Synchronous callers embed buffered reply channels (`replyCh := make(chan Result, 1)`) inside query/command events to receive state snapshots without violating ownership.
 
@@ -111,7 +113,7 @@ The engine avoids data races and mutex contention:
   - If `ActionClarify` is selected, the task transitions to `StatusAwaitingClarification`.
   - Transitive downstream dependents are marked `StatusBlocked`.
   - Independent DAG branches continue running concurrently without stalling.
-  - When the user answers via `POST /api/v1/plans/{planID}/tasks/{taskID}/clarify`, the task is updated and re-queued, and downstream dependents are unblocked to `StatusPending`.
+  - When the user answers via `POST /api/v1/plans/{planID}/clarify`, the task is updated and re-queued, and downstream dependents are unblocked to `StatusPending`.
 
 ### 5. Production Operations & Clean Shutdown
 - **Zero-Dependency Mock Mode:** Defaults to offline deterministic mock execution so that tests and binaries run immediately without external API keys or local LLM instances.
@@ -123,14 +125,11 @@ The engine avoids data races and mutex contention:
 
 ### Build and Run
 ```bash
-# Build the binary
+# Build the binary (or use make -f builder/Makefile.golang build)
 go build -o orchestrator main.go
 
-# Run offline with deterministic mock model and example blueprint
-./orchestrator -blueprint example_blueprint.json -port 8080
-
 # Run connected to real OpenAI-compatible model endpoints
-./orchestrator -mode http -lrm-url http://localhost:8000 -worker-url http://localhost:8001 -port 8080
+./orchestrator -lrm-url http://localhost:8000 -worker-url http://localhost:8001 -port 8080
 ```
 
 ### Running Tests
